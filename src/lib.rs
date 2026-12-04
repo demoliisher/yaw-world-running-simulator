@@ -1,4 +1,4 @@
-//! yaww-sim: realistic campus scoring-run simulation library.
+//! yaw-world-running-simulator: realistic campus scoring-run simulation library.
 //!
 //! The library consumes a school mod (roads / fence / rules, fetched by
 //! the caller) plus simulation parameters (built-in defaults, overridable

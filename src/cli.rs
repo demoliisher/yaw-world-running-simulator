@@ -1,14 +1,14 @@
-//! CLI shell over the yaww-sim library: mod + start + seed in, RunRecord
+//! CLI shell over the yaw-world-running-simulator library: mod + start + seed in, RunRecord
 //! JSON out. The GUI (and any client) drives the simulation through this
 //! binary until it embeds the crate directly.
 
 use std::io::Write;
 
-use yaww_sim::degenerate::{build_degenerate, DegeneratePlan};
-use yaww_sim::moddata::SchoolMod;
-use yaww_sim::params::SimParams;
-use yaww_sim::pipeline::{simulate, simulate_with_points};
-use yaww_sim::SimCheckpoint;
+use yaw_world_running_simulator::degenerate::{build_degenerate, DegeneratePlan};
+use yaw_world_running_simulator::moddata::SchoolMod;
+use yaw_world_running_simulator::params::SimParams;
+use yaw_world_running_simulator::pipeline::{simulate, simulate_with_points};
+use yaw_world_running_simulator::SimCheckpoint;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -266,7 +266,7 @@ fn load_points(path: &str) -> Result<Vec<SimCheckpoint>, String> {
 
 fn print_help() {
     println!(
-        "yaww-sim-cli -- school mod scoring-run simulator\n\
+        "yaw-world-running-simulator-cli -- school mod scoring-run simulator\n\
          \n\
          Options:\n\
          \x20 --mod <path>          the collected mod JSON (required without --fence)\n\

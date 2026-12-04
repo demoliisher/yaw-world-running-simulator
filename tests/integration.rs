@@ -1,12 +1,12 @@
 //! Integration: the real school mod through the whole simulate() pipeline.
 
-use yaww_sim::moddata::SchoolMod;
-use yaww_sim::params::SimParams;
-use yaww_sim::pipeline::{simulate, simulate_with_points};
-use yaww_sim::SimCheckpoint;
+use yaw_world_running_simulator::moddata::SchoolMod;
+use yaw_world_running_simulator::params::SimParams;
+use yaw_world_running_simulator::pipeline::{simulate, simulate_with_points};
+use yaw_world_running_simulator::SimCheckpoint;
 
 const MOD_PATH: &str =
-    r"D:\Projects\SportsWorldCrack\yaw-world-school-mods\collected\73d8d63.json";
+    r"D:\Projects\SportsWorldCrack\yaw-world-school-modules\collected\73d8d63.json";
 const START_LL: (f64, f64) = (113.4127166, 22.47571269); // GCJ-02
 
 /// Six road points probed off the real mod's network (GCJ-02, each within

@@ -1,16 +1,16 @@
 [package]
-name = "yaww-sim"
+name = "yaw-world-running-simulator"
 version = "0.1.0"
 edition = "2021"
 description = "Realistic campus scoring-run simulator for Yaw World: consumes a school mod's roads/fence/rules and produces a qualifying run record"
 license = "MIT"
 
 [lib]
-name = "yaww_sim"
+name = "yaw_world_running_simulator"
 path = "src/lib.rs"
 
 [[bin]]
-name = "yaww-sim-cli"
+name = "yaw-world-running-simulator-cli"
 path = "src/cli.rs"
 
 [dependencies]

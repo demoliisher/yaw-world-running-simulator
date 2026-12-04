@@ -7,9 +7,9 @@
 //! road network: one fix per 5 s, every fix inside the fence, every
 //! checkpoint visited, the row-shape mix present, the seed reproducing.
 
-use yaww_sim::degenerate::{build_degenerate, DegenerateFix, DegeneratePlan};
-use yaww_sim::params::SimParams;
-use yaww_sim::stroll::StrollRng;
+use yaw_world_running_simulator::degenerate::{build_degenerate, DegenerateFix, DegeneratePlan};
+use yaw_world_running_simulator::params::SimParams;
+use yaw_world_running_simulator::stroll::StrollRng;
 
 /// A small square fence near the campus (GCJ-02 lng/lat, ~700 m a side).
 const FENCE: [(f64, f64); 5] = [
