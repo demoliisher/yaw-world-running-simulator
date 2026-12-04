@@ -1,0 +1,29 @@
+//! yaww-sim: realistic campus scoring-run simulation library.
+//!
+//! The library consumes a school mod (roads / fence / rules, fetched by
+//! the caller) plus simulation parameters (built-in defaults, overridable
+//! per call) and one seed, and returns one frozen [`RunRecord`] — the
+//! upload-facing series and everything charts need. No network, no config
+//! files: the client owns all of those.
+//!
+//! The Python implementation (the repo's earlier form) is the reference;
+//! module docs, constant names, and behaviour match it one for one so the
+//! two can be diffed against each other.
+
+pub mod geo;
+pub mod models;
+pub mod dijkstra;
+pub mod campus_map;
+pub mod stroll;
+pub mod pacing;
+pub mod altitude;
+pub mod immersive;
+pub mod pipeline;
+pub mod params;
+pub mod moddata;
+
+pub use campus_map::CampusMap;
+pub use immersive::ImmersiveSession;
+pub use moddata::SchoolMod;
+pub use params::SimParams;
+pub use pipeline::{simulate, simulate_full, RunRecord};

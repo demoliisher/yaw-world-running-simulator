@@ -1,0 +1,342 @@
+//! The simulate() facade: one seed reproduces one whole record.
+//!
+//! Matches Python `pipeline.py`: road graph from the mod, stroll wander,
+//! speed schedule, cadence, altitude, folded into one frozen `RunRecord`.
+
+use serde::Serialize;
+
+use crate::altitude::{simulated_series, PerpLookup};
+use crate::campus_map::CampusMap;
+use crate::immersive::ImmersiveSession;
+use crate::moddata::SchoolMod;
+use crate::models::PointRun;
+use crate::pacing::{
+    anchor_stations_of, slow_stations_of, SpeedScheduler, CHECKPOINT_ZONE_M, DT_SEC,
+};
+use crate::params::SimParams;
+use crate::stroll::build_stroll_path;
+
+/// One finished simulated record: the deliverable the client consumes.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunRecord {
+    pub school: String,
+    pub seed: u64,
+    pub total_m: f64,
+    pub total_sec: f64,
+    /// One entry per 5 s interval: (t, lng, lat, alt, steps).
+    pub fixes: Vec<Fix>,
+    /// m/s per plan step.
+    pub pace_series: Vec<f64>,
+    /// Spm per plan step.
+    pub cadence_series: Vec<f64>,
+    /// Pool remainder per plan step.
+    pub stamina_series: Vec<f64>,
+    /// The checkpoint long/lat in tag order.
+    pub points_ll: Vec<(f64, f64)>,
+    pub day_goal_m: f64,
+    pub gender: String,
+}
+
+/// One reported fix (every 5 s, the official location interval).
+#[derive(Debug, Clone, Serialize)]
+pub struct Fix {
+    pub t: f64,
+    pub lng: f64,
+    pub lat: f64,
+    pub alt: Option<f64>,
+    pub steps: i64,
+}
+
+impl RunRecord {
+    /// The record's effective pace: the number the server reads back.
+    pub fn pace_min_per_km(&self) -> f64 {
+        let minutes = self.total_sec / 60.0;
+        let km = self.total_m / 1000.0;
+        if km > 0.0 {
+            minutes / km
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
+fn mod_to_map(mod_: &SchoolMod) -> Result<CampusMap, String> {
+    CampusMap::from_features(mod_.roads_features.clone())
+}
+
+/// Simulate one full scoring run from `start_ll` (GCJ-02 lng/lat).
+///
+/// One seed determines the whole record: checkpoint picks, stroll wander
+/// and every random draw derive from it. Raises when the start is too far
+/// from the network or unplannable.
+pub fn simulate(
+    mod_: &SchoolMod,
+    params: &SimParams,
+    start_ll: (f64, f64),
+    seed: u64,
+    gender: &str,
+    run_limit: bool,
+) -> Result<RunRecord, String> {
+    params.validate()?;
+    let cmap = mod_to_map(mod_)?;
+    // The start must sit near the road network: a far-away point would
+    // plan a multi-kilometre connector leg and the pipeline would happily
+    // stroll along it for days.
+    let (x, y) = cmap.proj.xy(start_ll.0, start_ll.1);
+    let near = cmap.nearest_projection(x, y)?;
+    if near.dist > CHECKPOINT_ZONE_M {
+        return Err(format!(
+            "start is {:.0} m from the nearest road (max {CHECKPOINT_ZONE_M:.0} m)",
+            near.dist
+        ));
+    }
+    let daily_cap = mod_.rules_for(gender)?.day_goal_m;
+    let mut session = ImmersiveSession::new(&cmap, 60.0, run_limit, daily_cap, seed);
+    session.start((x, y)).ok_or("start does not yield a plannable scoring run")?;
+    // start() reveals one checkpoint; the record consumes the complete plan.
+    let run = session
+        .full_snapshot()
+        .cloned()
+        .ok_or("planned run has no full snapshot")?;
+    assemble(&cmap, mod_, params, &run, seed, seed ^ 0x51C4, gender)
+}
+
+/// Assemble a record from an already-planned run (the GUI reuses its map
+/// and session and re-rolls only the wander).
+pub fn simulate_full(
+    mod_: &SchoolMod,
+    params: &SimParams,
+    cmap: &CampusMap,
+    run: &PointRun,
+    seed: u64,
+    gender: &str,
+) -> Result<RunRecord, String> {
+    params.validate()?;
+    assemble(cmap, mod_, params, run, seed, seed ^ 0x51C4, gender)
+}
+
+fn assemble(
+    cmap: &CampusMap,
+    mod_: &SchoolMod,
+    params: &SimParams,
+    run: &PointRun,
+    stroll_seed: u64,
+    schedule_seed: u64,
+    gender: &str,
+) -> Result<RunRecord, String> {
+    let track_guide = cmap.track_lane_guide();
+    let forced_slow: Vec<(f64, f64)> = cmap.slow_spots.iter().map(|(_, xy)| *xy).collect();
+
+    let clean = clean_path(&run.path);
+    let mut anchors = run.points_xy.clone();
+    if let Some(start) = run.start_xy {
+        anchors.push(start);
+    }
+    let stroll = build_stroll_path(
+        &clean,
+        stroll_seed,
+        &anchors,
+        &track_guide.as_ref().map(|g| g.0.clone()).unwrap_or_default(),
+        track_guide.as_ref().map(|g| g.1),
+    );
+    let walked = stroll.points.clone();
+    let perp = PerpLookup::new(&clean, &stroll.lat_offsets);
+    let total_m = stroll.total_m;
+
+    let return_station = if run.return_m > 0.0 {
+        return_walk_start(run, total_m)
+    } else {
+        f64::INFINITY
+    };
+    let plan = if total_m > 0.0 {
+        let st = anchor_stations_of(&walked, &anchors);
+        let slow = slow_stations_of(&walked, &forced_slow, crate::pacing::SLOW_SPOT_RADIUS_M);
+        let finish_at = random_finish_station(total_m, return_station, stroll_seed);
+        let track_ring: Vec<(f64, f64)> =
+            track_guide.as_ref().map(|g| g.0.clone()).unwrap_or_default();
+        let track_test = move |x: f64, y: f64| -> bool {
+            !track_ring.is_empty()
+                && crate::geo::polygons::ring_distance(x, y, &track_ring)
+                    <= crate::pacing::TRACK_BAND_M
+        };
+        let mut sched = SpeedScheduler::new(
+            st,
+            Box::new(track_test),
+            slow,
+            schedule_seed,
+            return_station,
+            finish_at,
+            1.0,
+            params.to_physio(),
+        );
+        Some(sched.build(&walked))
+    } else {
+        None
+    };
+
+    let total_sec = plan.as_ref().map(|p| p.total_sec()).unwrap_or(0.0);
+    let alt_series = if total_m > 0.0 {
+        let distance_at = plan.as_ref().map(|p| {
+            move |t: f64| -> f64 { p.distance_at(t) }
+        });
+        simulated_series(
+            cmap,
+            &walked,
+            Some(&|s: f64| perp.at(s)),
+            distance_at.as_ref().map(|f| f as &dyn Fn(f64) -> f64),
+        )
+    } else {
+        vec![]
+    };
+
+    let (pace_series, cadence_series, stamina_series, fixes) = match &plan {
+        Some(p) => {
+            let fixes = fold_fixes(p, &walked, &alt_series, cmap);
+            (
+                p.speed.iter().map(|s| s / DT_SEC).collect(),
+                p.cadence.clone(),
+                p.stamina.clone(),
+                fixes,
+            )
+        }
+        None => (vec![], vec![], vec![], vec![]),
+    };
+
+    Ok(RunRecord {
+        school: mod_.school.clone(),
+        seed: stroll_seed,
+        total_m,
+        total_sec,
+        fixes,
+        pace_series,
+        cadence_series,
+        stamina_series,
+        points_ll: run
+            .points_xy
+            .iter()
+            .map(|&xy| cmap.proj.lonlat(xy.0, xy.1))
+            .collect(),
+        day_goal_m: mod_.rules_for(gender)?.day_goal_m,
+        gender: gender.to_string(),
+    })
+    .map_err(|e: String| e)
+}
+
+fn clean_path(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut clean = vec![];
+    for &p in pts {
+        if clean.is_empty() || dist(clean[clean.len() - 1], p) > 1e-9 {
+            clean.push(p);
+        }
+    }
+    clean
+}
+
+/// Cut the record mid-walk-home (a random cool-down end).
+fn random_finish_station(total_m: f64, return_station: f64, seed: u64) -> f64 {
+    if return_station.is_infinite() || total_m <= 0.0 {
+        return f64::INFINITY;
+    }
+    let tail = total_m - return_station;
+    if tail <= 30.0 {
+        return f64::INFINITY;
+    }
+    let mut rng = crate::stroll::StrollRng::new(seed ^ 0x91C7);
+    return_station + tail * rng.uniform(0.25, 0.9)
+}
+
+/// Station where the walk-home leg starts (by planned-path share).
+fn return_walk_start(run: &PointRun, anim_total: f64) -> f64 {
+    let Some(ret) = &run.return_leg else {
+        return f64::INFINITY;
+    };
+    if ret.path.is_empty() {
+        return f64::INFINITY;
+    }
+    let junction = ret.path[0];
+    let planned = &run.path;
+    let mut best = 0.0;
+    let mut acc = 0.0;
+    for w in planned.windows(2) {
+        acc += dist(w[0], w[1]);
+        if dist(w[1], junction) < 1e-9 {
+            best = acc;
+        }
+    }
+    let planned_total: f64 = planned.windows(2).map(|w| dist(w[0], w[1])).sum();
+    let share = if !planned.is_empty() && planned_total > 0.0 {
+        best / planned_total
+    } else {
+        0.0
+    };
+    anim_total * share
+}
+
+/// Fold the plan into 5 s fixes (lng/lat/altitude/steps).
+fn fold_fixes(
+    plan: &crate::pacing::SpeedPlan,
+    walked: &[(f64, f64)],
+    alt_series: &[(f64, f64)],
+    cmap: &CampusMap,
+) -> Vec<Fix> {
+    if walked.is_empty() {
+        return vec![];
+    }
+    let mut fixes = vec![];
+    let mut walked_dist = 0.0;
+    for (i, &step_m) in plan.speed.iter().enumerate() {
+        walked_dist += step_m;
+        let xy = point_at(walked, walked_dist);
+        let (lng, lat) = cmap.proj.lonlat(xy.0, xy.1);
+        let alt = alt_at(alt_series, walked_dist);
+        fixes.push(Fix {
+            t: i as f64 * DT_SEC,
+            lng,
+            lat,
+            alt,
+            steps: plan.steps[i],
+        });
+    }
+    fixes
+}
+
+fn point_at(pts: &[(f64, f64)], d: f64) -> (f64, f64) {
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = dist(w[0], w[1]);
+        if acc + seg >= d {
+            let f = if seg > 1e-9 { (d - acc) / seg } else { 0.0 };
+            return (
+                w[0].0 + (w[1].0 - w[0].0) * f,
+                w[0].1 + (w[1].1 - w[0].1) * f,
+            );
+        }
+        acc += seg;
+    }
+    pts[pts.len() - 1]
+}
+
+fn alt_at(alt_series: &[(f64, f64)], d: f64) -> Option<f64> {
+    if alt_series.is_empty() {
+        return None;
+    }
+    let hi = alt_series[alt_series.len() - 1].0;
+    if d <= alt_series[0].0 {
+        return Some(alt_series[0].1);
+    }
+    if d >= hi {
+        return Some(alt_series[alt_series.len() - 1].1);
+    }
+    for w in alt_series.windows(2) {
+        let ((s0, a0), (s1, a1)) = (w[0], w[1]);
+        if s0 <= d && d <= s1 {
+            let f = if s1 - s0 > 1e-9 { (d - s0) / (s1 - s0) } else { 0.0 };
+            return Some(a0 + (a1 - a0) * f);
+        }
+    }
+    None
+}
+
+fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (b.0 - a.0).hypot(b.1 - a.1)
+}

@@ -1,0 +1,21 @@
+[package]
+name = "yaww-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Realistic campus scoring-run simulator for Yaw World: consumes a school mod's roads/fence/rules and produces a qualifying run record"
+license = "MIT"
+
+[lib]
+name = "yaww_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yaww-sim-cli"
+path = "src/cli.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# (none: std only, like the Python original)
