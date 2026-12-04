@@ -11,17 +11,20 @@
 //! it through [`PhysioParams::with_overrides`] (the `SimParams` facade),
 //! never by mutating these constants.
 
-/// Stride length (m) by speed: the recorded median of distance/cadence per
-/// 0.5 m/s speed bin. Cadence follows from speed and stride.
-const STRIDE_TABLE: [(f64, f64); 8] = [
+/// Stride length (m) by speed: the median of distance/cadence per 0.5 m/s
+/// speed bin, recomputed 2026-12-05 from 84 recorded runs (male 45 / female
+/// 39, the cycling account excluded; 10-second windows, `steps`/`speeds`
+/// arrays, state==0 rows only). Cadence follows from speed and stride.
+const STRIDE_TABLE: [(f64, f64); 9] = [
     (1.0, 0.59),
     (1.5, 0.69),
-    (2.0, 0.81),
-    (2.5, 0.94),
-    (3.0, 1.07),
-    (3.5, 1.29),
-    (4.0, 1.49),
-    (4.5, 1.69),
+    (2.0, 0.80),
+    (2.5, 0.93),
+    (3.0, 1.05),
+    (3.5, 1.22),
+    (4.0, 1.42),
+    (4.5, 1.67),
+    (5.0, 2.07),
 ];
 
 pub const CADENCE_MIN_SPM: f64 = 90.0; // sanity clamp: below this a shuffle
