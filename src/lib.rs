@@ -21,6 +21,7 @@ pub mod immersive;
 pub mod pipeline;
 pub mod params;
 pub mod moddata;
+pub mod degenerate;
 
 pub use campus_map::CampusMap;
 pub use immersive::ImmersiveSession;
@@ -28,3 +29,4 @@ pub use moddata::SchoolMod;
 pub use models::SimCheckpoint;
 pub use params::SimParams;
 pub use pipeline::{simulate, simulate_full, simulate_with_points, RunRecord};
+pub use degenerate::{build_degenerate, DegenerateFix, DegeneratePlan};
