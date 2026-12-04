@@ -25,5 +25,6 @@ pub mod moddata;
 pub use campus_map::CampusMap;
 pub use immersive::ImmersiveSession;
 pub use moddata::SchoolMod;
+pub use models::SimCheckpoint;
 pub use params::SimParams;
-pub use pipeline::{simulate, simulate_full, RunRecord};
+pub use pipeline::{simulate, simulate_full, simulate_with_points, RunRecord};

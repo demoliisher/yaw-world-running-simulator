@@ -32,6 +32,8 @@ pub struct CampusMap {
     pub labels: Vec<(String, (f64, f64))>,
     /// Marked junctions (`crossing: "slow"` Points): (desc, xy).
     pub slow_spots: Vec<(String, (f64, f64))>,
+    /// The `crossing: "randlane"` Point: the track lane decision mark.
+    pub randlane_mark: Option<(f64, f64)>,
     /// Per node: (neighbour, weight, edge id, forward).
     pub adj: Vec<Vec<(usize, f64, usize, bool)>>,
     /// Edges a query may project onto (everything but area chords).
@@ -76,6 +78,7 @@ impl CampusMap {
             crossing_eids: HashSet::new(),
             labels: vec![],
             slow_spots: vec![],
+            randlane_mark: None,
             adj: vec![],
             proj_eids: vec![],
             random_eids: vec![],
@@ -104,18 +107,24 @@ impl CampusMap {
 
             match gtype {
                 "Point" => {
-                    // Marked spots on the road network (crossing: "slow" =
-                    // the pace schedule slows there unconditionally); not
-                    // routable, so only the mark is kept.
+                    // Marked spots on the road network; not routable, only
+                    // the mark is kept. "slow" = the pace schedule slows
+                    // there unconditionally; "randlane" = the track lane
+                    // decision point (each passage re-picks a lane).
                     let crossing = props
                         .get("crossing")
                         .and_then(|c| c.as_str())
                         .unwrap_or("")
                         .trim()
                         .to_lowercase();
-                    if crossing == "slow" {
+                    if crossing == "slow" || crossing == "randlane" {
                         if let Some(p) = geom.get("coordinates").and_then(pos2) {
-                            self.slow_spots.push((desc.clone(), self.proj.xy(p.0, p.1)));
+                            let xy = self.proj.xy(p.0, p.1);
+                            if crossing == "randlane" {
+                                self.randlane_mark = Some(xy);
+                            } else {
+                                self.slow_spots.push((desc.clone(), xy));
+                            }
                         }
                     }
                 }
@@ -693,7 +702,7 @@ impl CampusMap {
         out
     }
 
-    /// Running track geometry for the stroll: (ring, northernmost entrance).
+    /// Running track geometry for the stroll: (ring, lane-decision point).
     pub fn track_lane_guide(&self) -> Option<(Vec<(f64, f64)>, (f64, f64))> {
         let track = self
             .areas
@@ -701,6 +710,13 @@ impl CampusMap {
             .find(|a| a.desc == "田径场跑道" && a.kind == "ring")?;
         if track.ring_xy.len() < 3 {
             return None;
+        }
+        // The lane-decision point is the mod's `crossing: "randlane"` mark
+        // (each passage of it re-picks a lane) — a map annotation, not an
+        // inferred position. Maps without the mark fall back to the
+        // track's northernmost boundary node.
+        if let Some(mark) = self.randlane_mark {
+            return Some((track.ring_xy.clone(), mark));
         }
         let access = self.track_access_nodes(track);
         if access.is_empty() {
@@ -753,13 +769,13 @@ impl CampusMap {
     }
 
     /// Travel from `last_xy` to the track and keep running to the cap.
-    pub fn plan_cap_extension(
+    pub fn plan_track_extension(
         &self,
         last_xy: (f64, f64),
         base_total: f64,
-        daily_cap_m: f64,
+        target_m: f64,
     ) -> CapExtension {
-        let cap_m = daily_cap_m;
+        let cap_m = target_m;
         let Some(track) = self
             .areas
             .iter()

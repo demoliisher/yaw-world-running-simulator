@@ -34,8 +34,11 @@ pub struct ImmersiveSession<'a> {
     cmap: &'a CampusMap,
     n: usize,
     min_sep_m: f64,
-    pub run_limit: bool,
-    pub daily_cap_m: f64,
+    /// (rule minimum, rule maximum) of a run's mileage, in metres. The
+    /// slider target is validated against these by the caller.
+    pub target_bounds: (f64, f64),
+    /// The user's mileage target; `<= 0` disables the track cruising leg.
+    pub target_m: f64,
     rng: SessionRng,
 
     run: Option<PointRun>,
@@ -57,16 +60,16 @@ impl<'a> ImmersiveSession<'a> {
     pub fn new(
         cmap: &'a CampusMap,
         min_sep_m: f64,
-        run_limit: bool,
-        daily_cap_m: f64,
+        target_bounds: (f64, f64),
+        target_m: f64,
         seed: u64,
     ) -> Self {
         Self {
             cmap,
             n: 5,
             min_sep_m,
-            run_limit,
-            daily_cap_m,
+            target_bounds,
+            target_m,
             rng: SessionRng::new(seed),
             run: None,
             start_xy: None,
@@ -90,6 +93,11 @@ impl<'a> ImmersiveSession<'a> {
     }
 
     /// Use a map point as the start and plan the complete run.
+    ///
+    /// Bench-only: the five checkpoints are drawn by this session's RNG on
+    /// the mod's road network. A record planned here carries checkpoints the
+    /// server never issued — it can look right but must not be uploaded.
+    /// The upload-facing path is [`Self::start_from_points`].
     pub fn start(&mut self, start_xy: (f64, f64)) -> Option<&PointRun> {
         if self.run.is_some() {
             return self.run.as_ref();
@@ -122,6 +130,85 @@ impl<'a> ImmersiveSession<'a> {
             snap_last(&mut self.legs, source, cp_xy);
         }
 
+        self.seal_plan()
+    }
+
+    /// Plan the complete run through caller-supplied checkpoints — the
+    /// upload-facing path. The points come from the server's checkpoint
+    /// request (parsed by the caller into [`SimCheckpoint`]s); the session
+    /// only routes between them.
+    ///
+    /// The run visits `start -> points[0] -> … -> points[n-1]` in input
+    /// order. Exactly one point must carry `is_fixed`, and it is moved to
+    /// the end of the visit if it is not already last (the fixed point is
+    /// the destination the official client heads for). `n` is whatever the
+    /// caller supplied; the round's size is the server's to decide.
+    pub fn start_from_points(
+        &mut self,
+        start_xy: (f64, f64),
+        points: &[crate::models::SimCheckpoint],
+    ) -> Option<&PointRun> {
+        if self.run.is_some() {
+            return self.run.as_ref();
+        }
+        if points.len() < 2 {
+            return None;
+        }
+        if points.iter().filter(|p| p.is_fixed).count() != 1 {
+            return None;
+        }
+        // The fixed point is the destination: reorder so it is visited last.
+        let fixed_idx = points.iter().position(|p| p.is_fixed).unwrap();
+        let mut ordered: Vec<&crate::models::SimCheckpoint> = points.iter().collect();
+        if fixed_idx != points.len() - 1 {
+            let fixed = ordered.remove(fixed_idx);
+            ordered.push(fixed);
+        }
+
+        let (x, y) = start_xy;
+        let near = self.cmap.nearest_projection(x, y).ok()?;
+        if near.dist > crate::pacing::CHECKPOINT_ZONE_M {
+            return None;
+        }
+        // Every checkpoint must sit on the network too: a far-off point
+        // would plan a giant connector leg, same failure mode as a bad
+        // start. The 25 m check-in radius the client judges with bounds
+        // where a real fix could be; the road projection must beat it.
+        for p in &ordered {
+            let xy = self.cmap.proj.xy(p.gcj02.0, p.gcj02.1);
+            let near = self.cmap.nearest_projection(xy.0, xy.1).ok()?;
+            if near.dist > p.radius_m {
+                return None;
+            }
+        }
+
+        self.start_xy = Some(start_xy);
+        self.start_ll = Some(self.cmap.proj.lonlat(x, y));
+        self.points_ll = vec![];
+        self.points_xy = vec![];
+        self.leg_m = vec![];
+        self.leg_areas = vec![];
+        self.legs = vec![];
+        self.n = ordered.len();
+
+        let mut source = start_xy;
+        for p in &ordered {
+            let cp_xy = self.cmap.proj.xy(p.gcj02.0, p.gcj02.1);
+            let leg = self.cmap.shortest_route(source, cp_xy, 0.0)?;
+            self.points_ll.push(p.gcj02);
+            self.points_xy.push(cp_xy);
+            self.leg_m.push(leg.total_m);
+            self.leg_areas.push(leg.areas_used.clone());
+            self.legs.push(leg);
+            snap_last(&mut self.legs, source, cp_xy);
+            source = cp_xy;
+        }
+
+        self.seal_plan()
+    }
+
+    /// Shared tail of both planning paths: cap, walk home, first reveal.
+    fn seal_plan(&mut self) -> Option<&PointRun> {
         self.cap = self.plan_cap();
         self.return_leg = self.plan_return();
         self.revealed = 1;
@@ -187,7 +274,8 @@ impl<'a> ImmersiveSession<'a> {
         self.run.as_ref()
     }
 
-    /// Pick a random point on a road, away from start and checkpoints.
+    /// Pick a bench point on a road, away from start and the planned points.
+    /// Only [`Self::start`] (the bench path) uses this.
     fn new_point(&mut self, exclude: &[(f64, f64)]) -> Option<(f64, f64)> {
         for _ in 0..4000 {
             let r1 = self.rng.random();
@@ -202,14 +290,18 @@ impl<'a> ImmersiveSession<'a> {
         None
     }
 
+    /// The track cruising leg, planned when the checkpoint round alone does
+    /// not reach the mileage target: navigate to the track, cruise until the
+    /// target is met, then walk home. Reaching the target before the track
+    /// (or no target) means no extension — the run ends after the round.
     fn plan_cap(&self) -> Option<CapExtension> {
-        if !self.run_limit || self.daily_cap_m <= 0.0 || self.legs.is_empty() {
+        if self.target_m <= 0.0 || self.legs.is_empty() {
             return None;
         }
-        Some(self.cmap.plan_cap_extension(
+        Some(self.cmap.plan_track_extension(
             self.points_xy[self.points_xy.len() - 1],
             self.leg_m.iter().sum(),
-            self.daily_cap_m,
+            self.target_m,
         ))
     }
 

@@ -9,7 +9,7 @@ use crate::altitude::{simulated_series, PerpLookup};
 use crate::campus_map::CampusMap;
 use crate::immersive::ImmersiveSession;
 use crate::moddata::SchoolMod;
-use crate::models::PointRun;
+use crate::models::{PointRun, SimCheckpoint};
 use crate::pacing::{
     anchor_stations_of, slow_stations_of, SpeedScheduler, CHECKPOINT_ZONE_M, DT_SEC,
 };
@@ -35,6 +35,11 @@ pub struct RunRecord {
     pub points_ll: Vec<(f64, f64)>,
     pub day_goal_m: f64,
     pub gender: String,
+    /// The track-cruise leg's state: "" (no extension), "over" (target
+    /// reached before the track), "transit", "track", "no_track".
+    pub limit_state: String,
+    /// Distance run on the track during the cruise leg (0.0 if none).
+    pub track_m: f64,
 }
 
 /// One reported fix (every 5 s, the official location interval).
@@ -64,7 +69,32 @@ fn mod_to_map(mod_: &SchoolMod) -> Result<CampusMap, String> {
     CampusMap::from_features(mod_.roads_features.clone())
 }
 
+/// The mileage target the caller picked on the slider, validated against
+/// the rules' bounds (minDistance..dayGoal). `None` = no track cruising.
+fn resolve_target(
+    mod_: &SchoolMod,
+    gender: &str,
+    target_m: f64,
+) -> Result<((f64, f64), f64), String> {
+    let rules = mod_.rules_for(gender)?;
+    let bounds = (rules.min_distance_m, rules.day_goal_m);
+    if target_m <= 0.0 {
+        return Ok((bounds, 0.0));
+    }
+    if target_m < bounds.0 || target_m > bounds.1 {
+        return Err(format!(
+            "target mileage {:.0} m outside the rules' bounds [{:.0}, {:.0}] m",
+            target_m, bounds.0, bounds.1
+        ));
+    }
+    Ok((bounds, target_m))
+}
+
 /// Simulate one full scoring run from `start_ll` (GCJ-02 lng/lat).
+///
+/// Bench-only: the five checkpoints are drawn by the session RNG. The record
+/// carries checkpoints the server never issued, so it must not be uploaded;
+/// the upload-facing path is [`simulate_with_points`].
 ///
 /// One seed determines the whole record: checkpoint picks, stroll wander
 /// and every random draw derive from it. Raises when the start is too far
@@ -75,13 +105,10 @@ pub fn simulate(
     start_ll: (f64, f64),
     seed: u64,
     gender: &str,
-    run_limit: bool,
+    target_m: f64,
 ) -> Result<RunRecord, String> {
     params.validate()?;
     let cmap = mod_to_map(mod_)?;
-    // The start must sit near the road network: a far-away point would
-    // plan a multi-kilometre connector leg and the pipeline would happily
-    // stroll along it for days.
     let (x, y) = cmap.proj.xy(start_ll.0, start_ll.1);
     let near = cmap.nearest_projection(x, y)?;
     if near.dist > CHECKPOINT_ZONE_M {
@@ -90,10 +117,65 @@ pub fn simulate(
             near.dist
         ));
     }
-    let daily_cap = mod_.rules_for(gender)?.day_goal_m;
-    let mut session = ImmersiveSession::new(&cmap, 60.0, run_limit, daily_cap, seed);
+    let (bounds, target) = resolve_target(mod_, gender, target_m)?;
+    let mut session = ImmersiveSession::new(&cmap, 60.0, bounds, target, seed);
     session.start((x, y)).ok_or("start does not yield a plannable scoring run")?;
     // start() reveals one checkpoint; the record consumes the complete plan.
+    let run = session
+        .full_snapshot()
+        .cloned()
+        .ok_or("planned run has no full snapshot")?;
+    assemble(&cmap, mod_, params, &run, seed, seed ^ 0x51C4, gender)
+}
+
+/// Simulate one full scoring run through caller-supplied checkpoints — the
+/// upload-facing path.
+///
+/// The points are the server's checkpoint answer, parsed by the client into
+/// [`SimCheckpoint`]s (GCJ-02, exactly one `is_fixed`). `target_m` is the
+/// user's mileage pick from the slider: when the checkpoint round alone
+/// reaches it the run ends there, otherwise the runner cruises the track
+/// until the target and walks home (so the final mileage slightly exceeds
+/// the pick). Everything else — start guard, seed semantics, output shape —
+/// matches [`simulate`]. Raises when a point is off the network beyond its
+/// check-in radius, the fixed point is missing or duplicated, fewer than
+/// two points are supplied, or the target sits outside the rules' bounds.
+pub fn simulate_with_points(
+    mod_: &SchoolMod,
+    params: &SimParams,
+    start_ll: (f64, f64),
+    points: &[SimCheckpoint],
+    seed: u64,
+    gender: &str,
+    target_m: f64,
+) -> Result<RunRecord, String> {
+    params.validate()?;
+    if points.len() < 2 {
+        return Err(format!(
+            "the server's checkpoint answer has {} point(s); a scoring run needs at least 2",
+            points.len()
+        ));
+    }
+    let fixed = points.iter().filter(|p| p.is_fixed).count();
+    if fixed != 1 {
+        return Err(format!(
+            "exactly one checkpoint must carry is_fixed, got {fixed}"
+        ));
+    }
+    let cmap = mod_to_map(mod_)?;
+    let (x, y) = cmap.proj.xy(start_ll.0, start_ll.1);
+    let near = cmap.nearest_projection(x, y)?;
+    if near.dist > CHECKPOINT_ZONE_M {
+        return Err(format!(
+            "start is {:.0} m from the nearest road (max {CHECKPOINT_ZONE_M:.0} m)",
+            near.dist
+        ));
+    }
+    let (bounds, target) = resolve_target(mod_, gender, target_m)?;
+    let mut session = ImmersiveSession::new(&cmap, 60.0, bounds, target, seed);
+    session
+        .start_from_points((x, y), points)
+        .ok_or("checkpoints do not yield a plannable scoring run")?;
     let run = session
         .full_snapshot()
         .cloned()
@@ -218,6 +300,8 @@ fn assemble(
             .collect(),
         day_goal_m: mod_.rules_for(gender)?.day_goal_m,
         gender: gender.to_string(),
+        limit_state: run.limit_state.clone(),
+        track_m: run.track_m,
     })
     .map_err(|e: String| e)
 }

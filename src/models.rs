@@ -5,6 +5,29 @@
 
 use serde::Serialize;
 
+/// One externally supplied scoring checkpoint (GCJ-02).
+///
+/// Field-for-field the client's parsed `RunCheckpoint` (ywa
+/// `data/runarea/CampusZone.kt`), which is itself the parsed shape of the
+/// server's `pointsResModels[]` (`{lon,lat,isFixed,pointName,glon,glat}`).
+/// The raw response is parsed *by the caller* into this — the sim never
+/// sees server JSON or the bare `lon/lat` pair (BD-09 magnitude, not
+/// WGS-84; see ywa `.agents/knowledge/geo-datums.md`).
+#[derive(Debug, Clone)]
+pub struct SimCheckpoint {
+    pub id: i64,
+    pub name: String,
+    /// GCJ-02 (lng, lat) — the datum the mod's roads/fence already use.
+    pub gcj02: (f64, f64),
+    /// Check-in judgement radius in metres; the client passes the value it
+    /// judges with (25.0 unless the server sent one).
+    pub radius_m: f64,
+    /// `pointsResModels[].isFixed == 1`: the one fixed point of the round.
+    /// The fixed point is run *last* (it is the destination checkpoint the
+    /// official client heads for); un-ordered input is sorted by it.
+    pub is_fixed: bool,
+}
+
 /// A graph edge. `kind`: line / ring / area_boundary / area_chord.
 #[derive(Debug, Clone, Serialize)]
 pub struct Edge {

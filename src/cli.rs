@@ -6,7 +6,8 @@ use std::io::Write;
 
 use yaww_sim::moddata::SchoolMod;
 use yaww_sim::params::SimParams;
-use yaww_sim::pipeline::simulate;
+use yaww_sim::pipeline::{simulate, simulate_with_points};
+use yaww_sim::SimCheckpoint;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,8 +15,11 @@ fn main() {
     let mut start: Option<(f64, f64)> = None;
     let mut seed: u64 = 0;
     let mut gender = "male".to_string();
-    let mut run_limit = true;
+    // Mileage target in metres; 0 = run the checkpoints only (no track
+    // cruising). Validated against the rules' bounds inside the pipeline.
+    let mut target_m: f64 = 0.0;
     let mut out_path: Option<String> = None;
+    let mut points_path: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -29,6 +33,11 @@ fn main() {
                 start = args.get(i + 1).and_then(|s| parse_start(s));
                 i += 2;
             }
+            "--points" => {
+                // JSON file: [{id, name, gcj02: [lng, lat], radius_m, is_fixed}, …]
+                points_path = Some(args.get(i + 1).cloned().unwrap_or_default());
+                i += 2;
+            }
             "--seed" => {
                 seed = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 i += 2;
@@ -37,9 +46,9 @@ fn main() {
                 gender = args.get(i + 1).cloned().unwrap_or_else(|| "male".into());
                 i += 2;
             }
-            "--no-run-limit" => {
-                run_limit = false;
-                i += 1;
+            "--target" => {
+                target_m = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                i += 2;
             }
             "--out" => {
                 out_path = Some(args.get(i + 1).cloned().unwrap_or_default());
@@ -72,11 +81,31 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let record = match simulate(&m, &SimParams::default(), start, seed, &gender, run_limit) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("simulate failed: {e}");
-            std::process::exit(1);
+    // --points switches to the upload-facing path (server-issued points,
+    // parsed ahead of the call); without it the bench RNG plans the round
+    // and the record must not be uploaded.
+    let record = if let Some(path) = points_path {
+        let points = match load_points(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("points load failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        match simulate_with_points(&m, &SimParams::default(), start, &points, seed, &gender, target_m) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("simulate failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        match simulate(&m, &SimParams::default(), start, seed, &gender, target_m) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("simulate failed: {e}");
+                std::process::exit(1);
+            }
         }
     };
 
@@ -110,6 +139,44 @@ fn parse_start(s: &str) -> Option<(f64, f64)> {
     Some((lng, lat))
 }
 
+/// The --points file shape: a bare array of the client's parsed checkpoints.
+/// One `is_fixed: true` per round; `gcj02` is `[lng, lat]`.
+fn load_points(path: &str) -> Result<Vec<SimCheckpoint>, String> {
+    #[derive(serde::Deserialize)]
+    struct RawPoint {
+        #[serde(default)]
+        id: i64,
+        #[serde(default)]
+        name: String,
+        gcj02: (f64, f64),
+        #[serde(default = "default_radius")]
+        radius_m: f64,
+        #[serde(default)]
+        is_fixed: bool,
+    }
+    fn default_radius() -> f64 {
+        25.0
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let raw: Vec<RawPoint> =
+        serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    Ok(raw
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| SimCheckpoint {
+            id: p.id,
+            name: if p.name.trim().is_empty() {
+                format!("打卡点 {}", i + 1)
+            } else {
+                p.name
+            },
+            gcj02: p.gcj02,
+            radius_m: p.radius_m,
+            is_fixed: p.is_fixed,
+        })
+        .collect())
+}
+
 fn print_help() {
     println!(
         "yaww-sim-cli -- school mod scoring-run simulator\n\
@@ -117,9 +184,16 @@ fn print_help() {
          Options:\n\
          \x20 --mod <path>          the collected mod JSON (required)\n\
          \x20 --start lng,lat       GCJ-02 start point (required)\n\
+         \x20 --points <path>       checkpoint JSON (upload-facing); omit for the bench RNG\n\
          \x20 --seed <u64>          the record's seed (default 0)\n\
          \x20 --gender male|female  default male\n\
-         \x20 --no-run-limit        skip the daily-cap track extension\n\
-         \x20 --out <path>          write the RunRecord JSON here (default stdout)"
+         \x20 --target <metres>    mileage target (rules bounds checked; 0 = checkpoints only)\n\
+         \x20 --out <path>          write the RunRecord JSON here (default stdout)\n\
+         \n\
+         Without --points the checkpoints are drawn locally (bench mode): the\n\
+         record looks right but carries points the server never issued — it\n\
+         must NOT be uploaded. With --points the file is a JSON array of\n\
+         {{\"id\": 1, \"name\": \"打卡点\", \"gcj02\": [lng, lat], \"radius_m\": 25.0,\n\
+         \"is_fixed\": false}}, exactly one is_fixed per round."
     );
 }

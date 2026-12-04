@@ -4,6 +4,17 @@
 
 **纯库**：无网络、无配置文件、无 GUI。mod 的拉取（manifest 解析、CDN 下载、缓存）由调用方完成，把 JSON 整体交给 `SchoolMod::from_value` 即可。
 
+## 打卡点的两种来源
+
+打卡点信息在真实流程里由运动世界服务器下发（`v560/get/{key}/distance/{minDistance}` 的 `pointsResModels[]`）。本库对它的处理分两条路径：
+
+| 入口 | 打卡点来源 | 用途 |
+| --- | --- | --- |
+| `simulate_with_points` / CLI `--points` | **调用方传入**：服务器响应解析后的 `SimCheckpoint` 数组（GCJ-02，恰一个 `is_fixed`） | 正式路径，产物可上传 |
+| `simulate` / CLI 缺省 | **库内 RNG 随机撒点**（台架行为） | 离线检视台架：产物形状正确，但携带服务器从未下发的点，**不可上传** |
+
+`SimCheckpoint` 字段：`id / name / gcj02: (lng, lat) / radius_m / is_fixed`，与安卓客户端解析产物 `RunCheckpoint`（`data/runarea/CampusZone.kt`）逐字段对应。原始响应的两套坐标（`lon/lat` 与 `glon/glat`）的换算坑在客户端解析层解决，本库只收 GCJ-02 一份。`is_fixed` 的点排在跑程最后（终点打卡点）。
+
 ## 交付形态
 
 | 产物 | 用途 |
@@ -14,10 +25,27 @@
 ## CLI 用法
 
 ```bash
+# 台架模式（打卡点本地随机，不可上传）
 yaww-sim-cli --mod collected/73d8d63.json \
              --start "113.4127166,22.47571269" \
              --seed 42 --gender male \
              --out record.json
+
+# 正式模式（打卡点来自服务器，可上传）
+yaww-sim-cli --mod collected/73d8d63.json \
+             --start "113.4127166,22.47571269" \
+             --points points.json \
+             --seed 42 --gender male \
+             --out record.json
+```
+
+`points.json` 是 `SimCheckpoint` 数组：
+
+```json
+[
+  {"id": 1, "name": "打卡点 1", "gcj02": [113.4127, 22.4757], "radius_m": 25.0, "is_fixed": false},
+  {"id": 2, "name": "打卡点 2", "gcj02": [113.4201, 22.4802], "radius_m": 25.0, "is_fixed": true}
+]
 ```
 
 release 构建单条记录 < 0.4 s（8.2 km / 78 min / 935 个 5 s fix）。
@@ -25,15 +53,19 @@ release 构建单条记录 < 0.4 s（8.2 km / 78 min / 935 个 5 s fix）。
 ## 库用法（Rust）
 
 ```rust
-use yaww_sim::{SchoolMod, SimParams, simulate};
+use yaww_sim::{SchoolMod, SimParams, SimCheckpoint, simulate_with_points};
 
 let m = SchoolMod::from_path("collected/73d8d63.json")?;
-let record = simulate(&m, &SimParams::default(),
-                      (113.4127166, 22.47571269), 42, "male", true)?;
+let points = vec![
+    SimCheckpoint { id: 1, name: "打卡点 1".into(), gcj02: (113.4127, 22.4757), radius_m: 25.0, is_fixed: false },
+    SimCheckpoint { id: 2, name: "打卡点 2".into(), gcj02: (113.4201, 22.4802), radius_m: 25.0, is_fixed: true },
+];
+let record = simulate_with_points(&m, &SimParams::default(),
+                      (113.4127166, 22.47571269), &points, 42, "male", true)?;
 println!("{} m, {:.2} min/km", record.total_m, record.pace_min_per_km());
 ```
 
-同一个 `(mod, params, start, seed)` 组合完整复现同一条记录——全部随机性（打卡点、漫步、加减速、徘徊时长、收尾截断）由单种子派生。注意：Rust 与 Python 的 RNG 流不同，跨语言同 seed 不逐位一致；对拍走统计形状（距离/时长/配速分布）。
+同一个 `(mod, params, points, start, seed)` 组合完整复现同一条记录——打卡点之外的随机性（漫步、加减速、徘徊时长、收尾截断）由单种子派生；正式路径里打卡点本身是服务器下发的事实，不再参与随机。注意：Rust 与 Python 的 RNG 流不同，跨语言同 seed 不逐位一致；对拍走统计形状（距离/时长/配速分布）。
 
 ## 模块对照（Python 参照实现 → Rust）
 
@@ -46,7 +78,7 @@ println!("{} m, {:.2} min/km", record.total_m, record.pace_min_per_km());
 | `routing/stroll.py` | `stroll.rs` | 右侧车道漫步、拐弯圆弧、跑道分道 |
 | `routing/pacing.py` | `pacing.rs` | 速度调度、耐力、加减速、步频 |
 | `routing/altitude.py` | `altitude.rs` | 海拔剖面 + 设备抖动 + 路拱 |
-| `routing/immersive.py` | `immersive.rs` | 逐点揭示的评分跑状态机 |
+| `routing/immersive.py` | `immersive.rs` | 逐点揭示的评分跑状态机（`start` 台架随机撒点 / `start_from_points` 服务器点集注入） |
 | `pipeline.py` | `pipeline.rs` | `simulate` 门面 + `RunRecord` |
 | `mod.py` / `params.py` | `moddata.rs` / `params.rs` | mod 契约、参数默认值表 |
 
@@ -55,13 +87,13 @@ println!("{} m, {:.2} min/km", record.total_m, record.pace_min_per_km());
 ## 与其他仓库的关系
 
 - **yaw-world-school-mods**：mod 数据源（jsDelivr 交付），本库只消费其解析结果。
-- **yaw-world-core（ywc）**：本 crate 即算法本体，ywc 依赖或收编此 crate，「移植」这一步不存在。
+- **yaw-world-core（ywc）**：本 crate 即算法本体，ywc 依赖或收编此 crate，「移植」这一步不存在。打卡点由 ywc 的网络层请求服务器、解析成 `SimCheckpoint` 后喂进来。
 - **campus-nav-alg**：Python 参照实现 + GUI（薄壳，调 CLI 或经 PyO3 嵌入）。Python 版保留作对拍参照。
 
 ## 开发
 
 ```bash
-cargo test          # 20 项：单元 + 真实 mod 集成
+cargo test          # 24 项：单元 + 真实 mod 集成
 cargo build --release
 ```
 
