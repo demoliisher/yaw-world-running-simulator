@@ -19,7 +19,7 @@
 
 | 产物 | 用途 |
 | --- | --- |
-| `yaw_world_running_simulator` lib crate | Rust 客户端（yaw-world-protocol）直接 `cargo` 依赖；算法与判定共库 |
+| `simulator` lib crate | Rust 客户端（yaw-world-protocol）直接 `cargo` 依赖；算法与判定共库 |
 | `yaw-world-running-simulator-cli` 二进制 | Python GUI / 脚本调用：`--mod + --start + --seed` 进，RunRecord JSON 出 |
 
 ## CLI 用法
@@ -53,7 +53,7 @@ release 构建单条记录 < 0.4 s（8.2 km / 78 min / 935 个 5 s fix）。
 ## 库用法（Rust）
 
 ```rust
-use yaw_world_running_simulator::{SchoolMod, SimParams, SimCheckpoint, simulate_with_points};
+use simulator::{SchoolMod, SimParams, SimCheckpoint, simulate_with_points};
 
 let m = SchoolMod::from_path("collected/73d8d63.json")?;
 let points = vec![

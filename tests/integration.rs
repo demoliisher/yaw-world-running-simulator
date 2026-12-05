@@ -1,9 +1,9 @@
 //! Integration: the real school mod through the whole simulate() pipeline.
 
-use yaw_world_running_simulator::moddata::SchoolMod;
-use yaw_world_running_simulator::params::SimParams;
-use yaw_world_running_simulator::pipeline::{simulate, simulate_with_points};
-use yaw_world_running_simulator::SimCheckpoint;
+use simulator::moddata::SchoolMod;
+use simulator::params::SimParams;
+use simulator::pipeline::{simulate, simulate_with_points};
+use simulator::SimCheckpoint;
 
 const MOD_PATH: &str =
     r"D:\Projects\SportsWorldCrack\yaw-world-school-modules\collected\73d8d63.json";
@@ -48,10 +48,10 @@ fn load_mod() -> Option<SchoolMod> {
 #[test]
 fn simulate_produces_a_qualifying_record() {
     let Some(m) = load_mod() else { return };
-    let rec = simulate(&m, &SimParams::default(), START_LL, 42, "male", 0.0)
+    let rec = simulate(&m, &SimParams::default(), START_LL, 42, 1, 0.0)
         .expect("simulate should plan");
     assert_eq!(rec.school, m.school);
-    assert_eq!(rec.gender, "male");
+    assert_eq!(rec.sex, 1);
     assert_eq!(rec.day_goal_m, 8000.0);
     assert!(rec.total_m > 1500.0, "above minDistance: {}", rec.total_m);
     assert!(rec.total_sec > 360.0, "above minRunTime: {}", rec.total_sec);
@@ -75,8 +75,8 @@ fn simulate_produces_a_qualifying_record() {
 #[test]
 fn same_seed_reproduces_the_same_record() {
     let Some(m) = load_mod() else { return };
-    let a = simulate(&m, &SimParams::default(), START_LL, 7, "male", 0.0).unwrap();
-    let b = simulate(&m, &SimParams::default(), START_LL, 7, "male", 0.0).unwrap();
+    let a = simulate(&m, &SimParams::default(), START_LL, 7, 1, 0.0).unwrap();
+    let b = simulate(&m, &SimParams::default(), START_LL, 7, 1, 0.0).unwrap();
     assert!((a.total_m - b.total_m).abs() < 1e-6);
     assert!((a.total_sec - b.total_sec).abs() < 1e-6);
     let a_lng: Vec<f64> = a.fixes.iter().map(|f| f.lng).collect();
@@ -88,16 +88,16 @@ fn same_seed_reproduces_the_same_record() {
 #[test]
 fn different_seeds_diverge() {
     let Some(m) = load_mod() else { return };
-    let a = simulate(&m, &SimParams::default(), START_LL, 1, "male", 0.0).unwrap();
-    let b = simulate(&m, &SimParams::default(), START_LL, 2, "male", 0.0).unwrap();
+    let a = simulate(&m, &SimParams::default(), START_LL, 1, 1, 0.0).unwrap();
+    let b = simulate(&m, &SimParams::default(), START_LL, 2, 1, 0.0).unwrap();
     assert!((a.total_m - b.total_m).abs() > 1e-3);
 }
 
 #[test]
 fn female_rules_change_the_cap() {
     let Some(m) = load_mod() else { return };
-    let rec = simulate(&m, &SimParams::default(), START_LL, 3, "female", 0.0).unwrap();
-    assert_eq!(rec.gender, "female");
+    let rec = simulate(&m, &SimParams::default(), START_LL, 3, 0, 0.0).unwrap();
+    assert_eq!(rec.sex, 0);
     assert_eq!(rec.day_goal_m, 5000.0);
 }
 
@@ -105,7 +105,7 @@ fn female_rules_change_the_cap() {
 fn unplannable_starts_fail_fast() {
     let Some(m) = load_mod() else { return };
     // Far away: the start guard rejects before any planning.
-    let err = simulate(&m, &SimParams::default(), (0.0, 0.0), 1, "male", 0.0)
+    let err = simulate(&m, &SimParams::default(), (0.0, 0.0), 1, 1, 0.0)
         .unwrap_err();
     assert!(err.contains("from the nearest road"), "{err}");
 }
@@ -114,7 +114,7 @@ fn unplannable_starts_fail_fast() {
 fn injected_points_plan_through_them() {
     let Some(m) = load_mod() else { return };
     let points = checkpoints_with_fixed_at(4);
-    let rec = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, "male", 0.0)
+    let rec = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 0.0)
         .expect("injected points should plan");
     assert_eq!(rec.points_ll.len(), 5);
     // The record's checkpoints are exactly the injected coordinates, in
@@ -136,7 +136,7 @@ fn injected_points_reject_off_road_checkpoints() {
     let mut points = checkpoints_with_fixed_at(4);
     // Last point dragged far off the network: beyond its 25 m radius.
     points[4].gcj02 = (113.45, 22.50);
-    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, "male", 0.0)
+    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 0.0)
         .unwrap_err();
     assert!(err.contains("plannable"), "{err}");
 }
@@ -151,13 +151,13 @@ fn injected_points_require_exactly_one_fixed() {
             p
         })
         .collect();
-    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &none_fixed, 42, "male", 0.0)
+    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &none_fixed, 42, 1, 0.0)
         .unwrap_err();
     assert!(err.contains("is_fixed"), "{err}");
 
     let mut two_fixed = checkpoints_with_fixed_at(4);
     two_fixed[0].is_fixed = true;
-    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &two_fixed, 42, "male", 0.0)
+    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &two_fixed, 42, 1, 0.0)
         .unwrap_err();
     assert!(err.contains("is_fixed"), "{err}");
 }
@@ -166,9 +166,9 @@ fn injected_points_require_exactly_one_fixed() {
 fn injected_points_same_seed_reproduces() {
     let Some(m) = load_mod() else { return };
     let points = checkpoints_with_fixed_at(4);
-    let a = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 9, "male", 0.0)
+    let a = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 9, 1, 0.0)
         .unwrap();
-    let b = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 9, "male", 0.0)
+    let b = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 9, 1, 0.0)
         .unwrap();
     assert!((a.total_m - b.total_m).abs() < 1e-6);
     assert!((a.total_sec - b.total_sec).abs() < 1e-6);
@@ -183,7 +183,7 @@ fn target_below_checkpoints_total_ends_early() {
     let points = checkpoints_with_fixed_at(4);
     // A target the checkpoint round alone already exceeds: no track leg,
     // and the plan ends with the walk home from the last checkpoint.
-    let rec = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, "male", 1600.0)
+    let rec = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 1600.0)
         .expect("a target within bounds should plan");
     // "over" (round alone met the target) or "transit" (the trip to the
     // track crossed it): either way the plan ends before any cruising.
@@ -202,7 +202,7 @@ fn target_above_checkpoints_total_adds_track_cruise() {
     let points = checkpoints_with_fixed_at(4);
     // A target the round cannot reach: the runner cruises the track until
     // the target, then walks home (final mileage slightly above the pick).
-    let rec = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, "male", 6000.0)
+    let rec = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 6000.0)
         .expect("a track target should plan");
     assert_eq!(rec.limit_state, "track", "track cruise planned: {}", rec.limit_state);
     assert!(rec.total_m >= 6000.0, "total {} reaches the target", rec.total_m);
@@ -213,10 +213,10 @@ fn target_above_checkpoints_total_adds_track_cruise() {
 fn target_outside_rules_bounds_fails_fast() {
     let Some(m) = load_mod() else { return };
     let points = checkpoints_with_fixed_at(4);
-    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, "male", 500.0)
+    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 500.0)
         .unwrap_err();
     assert!(err.contains("bounds"), "{err}");
-    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, "male", 9000.0)
+    let err = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 9000.0)
         .unwrap_err();
     assert!(err.contains("bounds"), "{err}");
 }

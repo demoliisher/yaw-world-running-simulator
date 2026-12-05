@@ -4,18 +4,18 @@
 
 use std::io::Write;
 
-use yaw_world_running_simulator::degenerate::{build_degenerate, DegeneratePlan};
-use yaw_world_running_simulator::moddata::SchoolMod;
-use yaw_world_running_simulator::params::SimParams;
-use yaw_world_running_simulator::pipeline::{simulate, simulate_with_points};
-use yaw_world_running_simulator::SimCheckpoint;
+use simulator::degenerate::{build_degenerate, DegeneratePlan};
+use simulator::moddata::SchoolMod;
+use simulator::params::SimParams;
+use simulator::pipeline::{simulate, simulate_with_points};
+use simulator::SimCheckpoint;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut mod_path: Option<String> = None;
     let mut start: Option<(f64, f64)> = None;
     let mut seed: u64 = 0;
-    let mut gender = "male".to_string();
+    let mut sex = 1usize;
     // Mileage target in metres; 0 = run the checkpoints only (no track
     // cruising). Validated against the rules' bounds inside the pipeline.
     let mut target_m: f64 = 0.0;
@@ -52,7 +52,10 @@ fn main() {
                 i += 2;
             }
             "--gender" => {
-                gender = args.get(i + 1).cloned().unwrap_or_else(|| "male".into());
+                sex = match args.get(i + 1).map(String::as_str) {
+                    Some("female") => 0,
+                    _ => 1,
+                };
                 i += 2;
             }
             "--target" => {
@@ -107,7 +110,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        match simulate_with_points(&m, &SimParams::default(), start, &points, seed, &gender, target_m) {
+        match simulate_with_points(&m, &SimParams::default(), start, &points, seed, sex, target_m) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("simulate failed: {e}");
@@ -115,7 +118,7 @@ fn main() {
             }
         }
     } else {
-        match simulate(&m, &SimParams::default(), start, seed, &gender, target_m) {
+        match simulate(&m, &SimParams::default(), start, seed, sex, target_m) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("simulate failed: {e}");
@@ -277,7 +280,7 @@ fn print_help() {
          \x20                       \"target\": metres}}; the output is the fix array with\n\
          \x20                       relative-t seconds (stamp wall time at packet assembly)\n\
          \x20 --seed <u64>          the record's seed (default 0)\n\
-         \x20 --gender male|female  default male\n\
+         \x20 --gender male|female  default male (mapped to the server's sex: female=0, male=1)\n\
          \x20 --target <metres>    mileage target (rules bounds checked; 0 = checkpoints only)\n\
          \x20 --out <path>          write the RunRecord JSON here (default stdout)\n\
          \n\
