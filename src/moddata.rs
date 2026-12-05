@@ -21,17 +21,17 @@ impl RunRules {
     pub fn from_value(data: &serde_json::Value) -> Result<Self, String> {
         let obj = data
             .as_object()
-            .ok_or_else(|| "rules entry must be an object".to_string())?;
+            .ok_or_else(|| "policy entry must be an object".to_string())?;
         let day_goal = obj
             .get("dayGoal")
             .and_then(|v| v.as_f64())
-            .ok_or_else(|| "rules missing dayGoal".to_string())?;
+            .ok_or_else(|| "policy missing dayGoal".to_string())?;
         let min_distance = obj
             .get("minDistance")
             .and_then(|v| v.as_f64())
-            .ok_or_else(|| "rules missing minDistance".to_string())?;
+            .ok_or_else(|| "policy missing minDistance".to_string())?;
         if day_goal <= 0.0 || min_distance < 0.0 {
-            return Err("rules dayGoal/minDistance out of range".to_string());
+            return Err("policy dayGoal/minDistance out of range".to_string());
         }
         Ok(Self {
             day_goal_m: day_goal,
@@ -41,12 +41,12 @@ impl RunRules {
     }
 }
 
-/// A parsed school mod: name, both genders' rules, fence, road features.
+/// A parsed school mod: name, both sexes' policy, fence, road features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchoolMod {
     pub school: String,
-    pub male_rules: RunRules,
-    pub female_rules: RunRules,
+    /// Indexed by the server's `sex` value: slot 0 is sex 0 (female), slot 1 is sex 1 (male).
+    pub policy: [RunRules; 2],
     /// Fence points in the mod's own [lat, lng] order.
     pub fence_ll: Vec<(f64, f64)>,
     /// GeoJSON features (GCJ-02 lng/lat), handed to CampusMap as-is.
@@ -62,17 +62,21 @@ impl SchoolMod {
             .as_object()
             .ok_or_else(|| "mod must be a JSON object".to_string())?;
         let school = obj
-            .get("school")
+            .get("meta")
+            .and_then(|meta| meta.get("school"))
             .and_then(|s| s.as_str())
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         if school.is_empty() {
-            return Err("mod has no school name".to_string());
+            return Err("mod has no meta.school name".to_string());
         }
-        let rules = obj.get("rules").ok_or_else(|| "mod has no rules".to_string())?;
-        let male = RunRules::from_value(rules.get("male").unwrap_or(&serde_json::Value::Null))?;
-        let female =
-            RunRules::from_value(rules.get("female").unwrap_or(&serde_json::Value::Null))?;
+        let policy = obj.get("policy").ok_or_else(|| "mod has no policy".to_string())?;
+        let policy = policy
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| "mod policy must be a two-element array indexed by sex".to_string())?;
+        let female = RunRules::from_value(&policy[0])?;
+        let male = RunRules::from_value(&policy[1])?;
         let fence = obj.get("fence").ok_or_else(|| "mod has no fence".to_string())?;
         let points = fence
             .get("points")
@@ -106,8 +110,7 @@ impl SchoolMod {
         }
         Ok(Self {
             school,
-            male_rules: male,
-            female_rules: female,
+            policy: [female, male],
             fence_ll,
             roads_features,
             meta: obj.get("meta").cloned().unwrap_or(serde_json::Value::Null),
@@ -121,13 +124,11 @@ impl SchoolMod {
         Self::from_value(&data)
     }
 
-    /// The gender's rules; male is the default (fast-fail otherwise).
-    pub fn rules_for(&self, gender: &str) -> Result<&RunRules, String> {
-        match gender {
-            "male" => Ok(&self.male_rules),
-            "female" => Ok(&self.female_rules),
-            other => Err(format!("unknown gender: {other:?}")),
-        }
+    /// The sex's policy slot, indexed by the server's `sex` value (0 female, 1 male).
+    pub fn rules_for(&self, sex: usize) -> Result<&RunRules, String> {
+        self.policy
+            .get(sex)
+            .ok_or_else(|| format!("unknown sex: {sex}"))
     }
 }
 
@@ -138,12 +139,11 @@ mod tests {
 
     fn valid_mod() -> serde_json::Value {
         json!({
-            "school": "测试学校",
-            "meta": {"updatedAt": "2026-12-04"},
-            "rules": {
-                "male": {"dayGoal": 8000.0, "minDistance": 1500, "speedTop": 2.17},
-                "female": {"dayGoal": 5000.0, "minDistance": 1000}
-            },
+            "meta": {"school": "测试学校", "updatedAt": "2026-12-04"},
+            "policy": [
+                {"dayGoal": 5000.0, "minDistance": 1000},
+                {"dayGoal": 8000.0, "minDistance": 1500, "speedTop": 2.17}
+            ],
             "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
             "roads": {"features": [
                 {"type": "Feature", "properties": {"desc": "路"},
@@ -157,29 +157,32 @@ mod tests {
     fn wraps_all_sections_and_keeps_raw_rules() {
         let m = SchoolMod::from_value(&valid_mod()).unwrap();
         assert_eq!(m.school, "测试学校");
-        assert_eq!(m.male_rules.day_goal_m, 8000.0);
-        assert_eq!(m.female_rules.min_distance_m, 1000.0);
+        assert_eq!(m.policy[1].day_goal_m, 8000.0);
+        assert_eq!(m.policy[0].min_distance_m, 1000.0);
         assert_eq!(m.fence_ll.len(), 3);
         assert_eq!(m.roads_features.len(), 1);
         // The scoring fields ride along untouched.
         assert_eq!(
-            m.male_rules.raw.get("speedTop").and_then(|v| v.as_f64()),
+            m.policy[1].raw.get("speedTop").and_then(|v| v.as_f64()),
             Some(2.17)
         );
     }
 
     #[test]
-    fn gender_lookup_and_fail_fast() {
+    fn sex_lookup_and_fail_fast() {
         let m = SchoolMod::from_value(&valid_mod()).unwrap();
-        assert!(m.rules_for("male").is_ok());
-        assert!(m.rules_for("female").is_ok());
-        assert!(m.rules_for("other").is_err());
+        assert!(m.rules_for(1).is_ok());
+        assert!(m.rules_for(0).is_ok());
+        assert!(m.rules_for(2).is_err());
         let mut broken = valid_mod();
-        broken["school"] = json!("");
+        broken["meta"]["school"] = json!("");
         assert!(SchoolMod::from_value(&broken).is_err());
         let mut no_goal = valid_mod();
-        no_goal["rules"]["male"].as_object_mut().unwrap().remove("dayGoal");
+        no_goal["policy"][1].as_object_mut().unwrap().remove("dayGoal");
         assert!(SchoolMod::from_value(&no_goal).is_err());
+        let mut one_slot = valid_mod();
+        one_slot["policy"] = json!([{"dayGoal": 5000.0, "minDistance": 1000.0}]);
+        assert!(SchoolMod::from_value(&one_slot).is_err());
         let mut bad_fence = valid_mod();
         bad_fence["fence"]["points"] = json!([[22.4, 113.4]]);
         assert!(SchoolMod::from_value(&bad_fence).is_err());

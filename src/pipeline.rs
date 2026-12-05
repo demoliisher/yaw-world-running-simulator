@@ -34,7 +34,7 @@ pub struct RunRecord {
     /// The checkpoint long/lat in tag order.
     pub points_ll: Vec<(f64, f64)>,
     pub day_goal_m: f64,
-    pub gender: String,
+    pub sex: usize,
     /// The track-cruise leg's state: "" (no extension), "over" (target
     /// reached before the track), "transit", "track", "no_track".
     pub limit_state: String,
@@ -103,10 +103,10 @@ fn mod_to_map(mod_: &SchoolMod) -> Result<CampusMap, String> {
 /// the rules' bounds (minDistance..dayGoal). `None` = no track cruising.
 fn resolve_target(
     mod_: &SchoolMod,
-    gender: &str,
+    sex: usize,
     target_m: f64,
 ) -> Result<((f64, f64), f64), String> {
-    let rules = mod_.rules_for(gender)?;
+    let rules = mod_.rules_for(sex)?;
     let bounds = (rules.min_distance_m, rules.day_goal_m);
     if target_m <= 0.0 {
         return Ok((bounds, 0.0));
@@ -134,7 +134,7 @@ pub fn simulate(
     params: &SimParams,
     start_ll: (f64, f64),
     seed: u64,
-    gender: &str,
+    sex: usize,
     target_m: f64,
 ) -> Result<RunRecord, String> {
     params.validate()?;
@@ -147,7 +147,7 @@ pub fn simulate(
             near.dist
         ));
     }
-    let (bounds, target) = resolve_target(mod_, gender, target_m)?;
+    let (bounds, target) = resolve_target(mod_, sex, target_m)?;
     let mut session = ImmersiveSession::new(&cmap, 60.0, bounds, target, seed);
     session.start((x, y)).ok_or("start does not yield a plannable scoring run")?;
     // start() reveals one checkpoint; the record consumes the complete plan.
@@ -155,7 +155,7 @@ pub fn simulate(
         .full_snapshot()
         .cloned()
         .ok_or("planned run has no full snapshot")?;
-    assemble(&cmap, mod_, params, &run, seed, seed ^ 0x51C4, gender)
+    assemble(&cmap, mod_, params, &run, seed, seed ^ 0x51C4, sex)
 }
 
 /// Simulate one full scoring run through caller-supplied checkpoints — the
@@ -176,7 +176,7 @@ pub fn simulate_with_points(
     start_ll: (f64, f64),
     points: &[SimCheckpoint],
     seed: u64,
-    gender: &str,
+    sex: usize,
     target_m: f64,
 ) -> Result<RunRecord, String> {
     params.validate()?;
@@ -201,7 +201,7 @@ pub fn simulate_with_points(
             near.dist
         ));
     }
-    let (bounds, target) = resolve_target(mod_, gender, target_m)?;
+    let (bounds, target) = resolve_target(mod_, sex, target_m)?;
     let mut session = ImmersiveSession::new(&cmap, 60.0, bounds, target, seed);
     session
         .start_from_points((x, y), points)
@@ -210,7 +210,7 @@ pub fn simulate_with_points(
         .full_snapshot()
         .cloned()
         .ok_or("planned run has no full snapshot")?;
-    assemble(&cmap, mod_, params, &run, seed, seed ^ 0x51C4, gender)
+    assemble(&cmap, mod_, params, &run, seed, seed ^ 0x51C4, sex)
 }
 
 /// Assemble a record from an already-planned run (the GUI reuses its map
@@ -221,10 +221,10 @@ pub fn simulate_full(
     cmap: &CampusMap,
     run: &PointRun,
     seed: u64,
-    gender: &str,
+    sex: usize,
 ) -> Result<RunRecord, String> {
     params.validate()?;
-    assemble(cmap, mod_, params, run, seed, seed ^ 0x51C4, gender)
+    assemble(cmap, mod_, params, run, seed, seed ^ 0x51C4, sex)
 }
 
 fn assemble(
@@ -234,7 +234,7 @@ fn assemble(
     run: &PointRun,
     stroll_seed: u64,
     schedule_seed: u64,
-    gender: &str,
+    sex: usize,
 ) -> Result<RunRecord, String> {
     let track_guide = cmap.track_lane_guide();
     let forced_slow: Vec<(f64, f64)> = cmap.slow_spots.iter().map(|(_, xy)| *xy).collect();
@@ -332,8 +332,8 @@ fn assemble(
             .iter()
             .map(|&xy| cmap.proj.lonlat(xy.0, xy.1))
             .collect(),
-        day_goal_m: mod_.rules_for(gender)?.day_goal_m,
-        gender: gender.to_string(),
+        day_goal_m: mod_.rules_for(sex)?.day_goal_m,
+        sex,
         limit_state: run.limit_state.clone(),
         track_m: run.track_m,
     })
