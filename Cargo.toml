@@ -1,0 +1,44 @@
+[package]
+name = "simulator"
+version = "0.1.0"
+edition = "2021"
+description = "Realistic campus scoring-run simulator for Yaw World: consumes a school mod's roads/fence/rules and produces a qualifying run record"
+license = "PolyForm-Noncommercial-1.0.0"
+
+[lib]
+name = "simulator"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "simulator-cli"
+path = "src/cli.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: without it the JSON parser is off by one ULP on some doubles, and the mod's
+# coordinates and the checkpoint pairs all pass through that parser.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+jni = { version = "0.21", optional = true }
+
+[build-dependencies]
+# `build.rs` hashes the library sources to stamp the version; build-time only, so nothing from
+# it rides into the artifact.
+sha2 = "0.10"
+
+[features]
+default = []
+jni-bridge = ["jni"]
+
+[dev-dependencies]
+# (none: std only, like the Python original)
+
+[profile.release]
+lto = true
+# Size over speed, same rationale as yaw-world-protocol: the .so rides in the APK, measured
+# −12% bytes vs opt-level 3 with tests green.
+opt-level = "s"
+# Panic = abort drops the landing pads; nothing catches unwinds here.
+panic = "abort"
+codegen-units = 1
+strip = true

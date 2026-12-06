@@ -1,0 +1,6 @@
+.venv/
+.pytest_tmp/
+__pycache__/
+*.pyc
+.scratch/
+target/
