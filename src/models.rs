@@ -5,6 +5,11 @@
 
 use serde::Serialize;
 
+/// The check-in radius in metres when the caller supplies none: the official client's own
+/// constant. The server never sends a radius, and the client judges with a closed `<= 25.0`
+/// interval (`RunRandomPImpl.java:349`, `RunSequencePImpl.java:201`, `FivePointPlugin.java:262`).
+pub const DEFAULT_CHECKPOINT_RADIUS_M: f64 = 25.0;
+
 /// One externally supplied scoring checkpoint (GCJ-02).
 ///
 /// Field-for-field the client's parsed `RunCheckpoint` (ywa
@@ -20,7 +25,7 @@ pub struct SimCheckpoint {
     /// GCJ-02 (lng, lat) — the datum the mod's roads/fence already use.
     pub gcj02: (f64, f64),
     /// Check-in judgement radius in metres; the client passes the value it
-    /// judges with (25.0 unless the server sent one).
+    /// judges with ([`DEFAULT_CHECKPOINT_RADIUS_M`] unless the server sent one).
     pub radius_m: f64,
     /// `pointsResModels[].isFixed == 1`: the one fixed point of the round.
     /// The fixed point is run *last* (it is the destination checkpoint the

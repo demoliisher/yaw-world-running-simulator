@@ -8,7 +8,7 @@ use simulator::degenerate::{build_degenerate, DegeneratePlan};
 use simulator::moddata::SchoolMod;
 use simulator::params::SimParams;
 use simulator::pipeline::{simulate, simulate_with_points};
-use simulator::SimCheckpoint;
+use simulator::{DEFAULT_CHECKPOINT_RADIUS_M, SimCheckpoint};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -245,7 +245,7 @@ fn load_points(path: &str) -> Result<Vec<SimCheckpoint>, String> {
         is_fixed: bool,
     }
     fn default_radius() -> f64 {
-        25.0
+        DEFAULT_CHECKPOINT_RADIUS_M
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let raw: Vec<RawPoint> =

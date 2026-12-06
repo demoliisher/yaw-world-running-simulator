@@ -19,8 +19,9 @@
 
 | 产物 | 用途 |
 | --- | --- |
-| `simulator` lib crate | Rust 客户端（yaw-world-protocol）直接 `cargo` 依赖；算法与判定共库 |
-| `yaw-world-running-simulator-cli` 二进制 | Python GUI / 脚本调用：`--mod + --start + --seed` 进，RunRecord JSON 出 |
+| `simulator` lib crate | Rust 程序直接 `cargo` 依赖（如桌面端 yaw-world-windows） |
+| `libsimulator.so` + 安卓端 `NativeSimulator` | 安卓客户端 yaw-world-android：`--features jni-bridge` 编出的 JNI 门，入口 `simRun` 与 `version`，请求与应答文档见 `src/ffi.rs` |
+| `yaw-world-running-simulator-cli` 二进制 | 脚本调用：`--mod + --start + --seed` 进，RunRecord JSON 出 |
 
 ## CLI 用法
 
@@ -87,13 +88,17 @@ println!("{} m, {:.2} min/km", record.total_m, record.pace_min_per_km());
 ## 与其他仓库的关系
 
 - **yaw-world-school-modules**：mod 数据源（jsDelivr 交付），本库只消费其解析结果。
-- **yaw-world-protocol**：本 crate 即算法本体，yaw-world-protocol 依赖或收编此 crate，「移植」这一步不存在。打卡点由 yaw-world-protocol 的网络层请求服务器、解析成 `SimCheckpoint` 后喂进来。
+- **yaw-world-protocol**：两个仓库各自出一个 `.so`，互不依赖。打卡点由它的网络层向服务器请求，安卓客户端解析后经 `simRun` 的请求文档喂进来。
 
 ## 开发
 
 ```bash
-cargo test          # 24 项：单元 + 真实 mod 集成
+cargo test          # 48 项：单元 + 真实 mod 集成
 cargo build --release
+
+# 安卓产物（工作目录：本仓库），产物契约与版本串同步见 yaw-world-android 的 .agents/knowledge/core-artifact-contract.md
+cargo ndk -t arm64-v8a \
+  -o <yaw-world-android>/app/src/main/jniLibs build --release --features jni-bridge
 ```
 
-集成测试读取工作区 `yaw-world-school-modules/collected/73d8d63.json`，缺文件时自动跳过。
+集成测试读取工作区 `yaw-world-school-modules/collected/73d8d63.json`，缺文件时自动跳过。`--features jni-bridge` 不是默认特性，漏掉时编出的 `.so` 没有任何 `NativeSimulator_` 符号。

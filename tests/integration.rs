@@ -1,5 +1,7 @@
-//! Integration: the real school mod through the whole simulate() pipeline.
+//! Integration: the real school mod through the whole simulate() pipeline and through the
+//! JSON door the Android client calls.
 
+use simulator::ffi::sim_run_json;
 use simulator::moddata::SchoolMod;
 use simulator::params::SimParams;
 use simulator::pipeline::{simulate, simulate_with_points};
@@ -43,6 +45,108 @@ fn load_mod() -> Option<SchoolMod> {
             None
         }
     }
+}
+
+/// The fixture mod as the document the client fetched, for requests through the JSON door.
+fn mod_document() -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(MOD_PATH).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The JSON door's request for the road points, composed the way the client does: no
+/// `radiusM`, so the door's own default applies.
+fn door_request(
+    m: &serde_json::Value,
+    points: &[SimCheckpoint],
+    extra: serde_json::Value,
+) -> String {
+    let mut request = serde_json::json!({
+        "mod": m,
+        "start": [START_LL.0, START_LL.1],
+        "points": points
+            .iter()
+            .map(|p| serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "gcj02": [p.gcj02.0, p.gcj02.1],
+                "isFixed": p.is_fixed
+            }))
+            .collect::<Vec<_>>(),
+        "sex": 1,
+        "targetM": 0.0,
+        "seed": 42
+    });
+    request
+        .as_object_mut()
+        .expect("the request is an object")
+        .extend(extra.as_object().expect("extras are an object").clone());
+    request.to_string()
+}
+
+fn door_error(answer: &str) -> String {
+    let answer: serde_json::Value = serde_json::from_str(answer).expect("the door answers JSON");
+    answer["error"].as_str().unwrap_or_default().to_string()
+}
+
+/// Same mod, points, seed and defaults on both roads: the door must hand back exactly what the
+/// typed API produces, which also pins its radius default to the 25 m the typed points carry.
+#[test]
+fn json_door_answers_what_the_typed_api_produces() {
+    let (Some(m), Some(document)) = (load_mod(), mod_document()) else { return };
+    let points = checkpoints_with_fixed_at(4);
+    let answer = sim_run_json(&door_request(&document, &points, serde_json::json!({})));
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("no refusal: {answer}");
+    let typed = simulate_with_points(&m, &SimParams::default(), START_LL, &points, 42, 1, 0.0)
+        .expect("injected points should plan");
+    assert_eq!(answer, serde_json::to_value(&typed).unwrap());
+}
+
+#[test]
+fn json_door_requires_exactly_one_fixed_point() {
+    let (Some(_), Some(document)) = (load_mod(), mod_document()) else { return };
+    let none_fixed: Vec<SimCheckpoint> = checkpoints_with_fixed_at(4)
+        .into_iter()
+        .map(|mut p| {
+            p.is_fixed = false;
+            p
+        })
+        .collect();
+    let error = door_error(&sim_run_json(&door_request(
+        &document,
+        &none_fixed,
+        serde_json::json!({}),
+    )));
+    assert!(error.contains("is_fixed"), "{error}");
+}
+
+/// A point dragged far off the network with no `radiusM` is refused: the default radius is
+/// finite, the same 25 m the typed path judges with.
+#[test]
+fn json_door_default_radius_stays_finite() {
+    let (Some(_), Some(document)) = (load_mod(), mod_document()) else { return };
+    let mut points = checkpoints_with_fixed_at(4);
+    points[4].gcj02 = (113.45, 22.50);
+    let error = door_error(&sim_run_json(&door_request(
+        &document,
+        &points,
+        serde_json::json!({}),
+    )));
+    assert!(error.contains("plannable"), "{error}");
+}
+
+/// The `params` document reaches the model: a faster cruise shortens the same plan.
+#[test]
+fn json_door_hands_params_to_the_model() {
+    let (Some(_), Some(document)) = (load_mod(), mod_document()) else { return };
+    let points = checkpoints_with_fixed_at(4);
+    let seconds = |extra: serde_json::Value| -> f64 {
+        let answer = sim_run_json(&door_request(&document, &points, extra));
+        let answer: serde_json::Value = serde_json::from_str(&answer).expect("no refusal: {answer}");
+        answer["total_sec"].as_f64().expect("total_sec is a number")
+    };
+    let default = seconds(serde_json::json!({}));
+    let faster = seconds(serde_json::json!({"params": {"runSpeedMps": 2.6}}));
+    assert!(faster < default, "faster {faster} s vs default {default} s");
 }
 
 #[test]
