@@ -225,6 +225,18 @@ pub struct DegeneratePlan {
     pub seed: u64,
 }
 
+/// What one degenerate build produces: the fixes plus the scheduler's own
+/// series, which the mod path also carries in its [`crate::pipeline::RunRecord`].
+struct DegenerateParts {
+    fixes: Vec<DegenerateFix>,
+    speed: Vec<f64>,
+    cadence: Vec<f64>,
+    stamina: Vec<f64>,
+    steps: Vec<i64>,
+    total_m: f64,
+    total_sec: f64,
+}
+
 /// Build one degenerate-mode record from a plan plus physio params.
 ///
 /// The checkpoint tour is the geometry; the speed/cadence/stamina timeline
@@ -236,6 +248,56 @@ pub fn build_degenerate(
     plan: &DegeneratePlan,
     params: &SimParams,
 ) -> Result<Vec<DegenerateFix>, String> {
+    Ok(degenerate_parts(plan, params)?.fixes)
+}
+
+/// The same record in the upload pipeline's shape, so a road-less campus
+/// produces a document the client's `simRun` parser already understands.
+///
+/// The plan carries no school or rule values; the caller passes what its
+/// mod document says. `day_goal_m` is 0 when the mod carries no policy.
+pub fn build_degenerate_record(
+    plan: &DegeneratePlan,
+    params: &SimParams,
+    school: &str,
+    sex: usize,
+    day_goal_m: f64,
+) -> Result<crate::pipeline::RunRecord, String> {
+    let parts = degenerate_parts(plan, params)?;
+    let fixes = parts
+        .fixes
+        .iter()
+        .enumerate()
+        .map(|(i, f)| crate::pipeline::Fix {
+            t: f.t,
+            lng: f.lng,
+            lat: f.lat,
+            alt: Some(f.alt),
+            steps: parts.steps[i],
+            receiver: Some(f.receiver.clone()),
+        })
+        .collect();
+    Ok(crate::pipeline::RunRecord {
+        school: school.to_string(),
+        seed: plan.seed,
+        total_m: parts.total_m,
+        total_sec: parts.total_sec,
+        fixes,
+        pace_series: parts.speed.iter().map(|s| s / DT_SEC).collect(),
+        cadence_series: parts.cadence,
+        stamina_series: parts.stamina,
+        points_ll: plan.checkpoints_gcj02.clone(),
+        day_goal_m,
+        sex,
+        limit_state: String::new(),
+        track_m: 0.0,
+    })
+}
+
+fn degenerate_parts(
+    plan: &DegeneratePlan,
+    params: &SimParams,
+) -> Result<DegenerateParts, String> {
     params.validate()?;
     if plan.fence_gcj02.len() < MIN_FENCE_VERTICES {
         return Err(format!(
@@ -378,7 +440,17 @@ pub fn build_degenerate(
 
     // The official receiver shape rides on top of everything.
     blend_row_shape(&mut fixes, &mut col_rng);
-    Ok(fixes)
+    let total_m = speed_plan.total_m();
+    let total_sec = speed_plan.total_sec();
+    Ok(DegenerateParts {
+        fixes,
+        speed: speed_plan.speed,
+        cadence: speed_plan.cadence,
+        stamina: speed_plan.stamina,
+        steps: speed_plan.steps,
+        total_m,
+        total_sec,
+    })
 }
 
 /// The path the run follows: the checkpoints in nearest-neighbour order
