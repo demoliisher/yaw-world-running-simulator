@@ -32,6 +32,9 @@ impl SessionRng {
 /// The immersive scoring run: planned whole at the start, revealed in parts.
 pub struct ImmersiveSession<'a> {
     cmap: &'a CampusMap,
+    /// The mod's fence in metric xy (lat/lng converted), empty when the
+    /// caller has none. A start inside it skips the road-distance cap.
+    fence_xy: Vec<(f64, f64)>,
     n: usize,
     min_sep_m: f64,
     /// (rule minimum, rule maximum) of a run's mileage, in metres. The
@@ -66,6 +69,7 @@ impl<'a> ImmersiveSession<'a> {
     ) -> Self {
         Self {
             cmap,
+            fence_xy: Vec::new(),
             n: 5,
             min_sep_m,
             target_bounds,
@@ -90,6 +94,16 @@ impl<'a> ImmersiveSession<'a> {
     /// The start point this session was planned from.
     pub fn start_xy(&self) -> Option<(f64, f64)> {
         self.start_xy
+    }
+
+    /// Hand the session the mod's fence (lat, lng pairs as the mod stores
+    /// them); a start inside it is accepted however far the nearest road is.
+    /// Without this call the road-distance cap applies everywhere.
+    pub fn set_fence_ll(&mut self, fence_ll: &[(f64, f64)]) {
+        self.fence_xy = fence_ll
+            .iter()
+            .map(|&(lat, lng)| self.cmap.proj.xy(lng, lat))
+            .collect();
     }
 
     /// Use a map point as the start and plan the complete run.
@@ -166,9 +180,17 @@ impl<'a> ImmersiveSession<'a> {
         }
 
         let (x, y) = start_xy;
-        let near = self.cmap.nearest_projection(x, y).ok()?;
-        if near.dist > crate::pacing::CHECKPOINT_ZONE_M {
-            return None;
+        // The start guard mirrors pipeline's `guard_start`: inside the fence
+        // any distance to the network is fine (the connector leg just gets
+        // longer); outside it the old cap applies. An empty fence (no fence
+        // in the mod) falls through to the cap.
+        if self.fence_xy.is_empty()
+            || !crate::geo::polygons::point_in_polygon(x, y, &self.fence_xy)
+        {
+            let near = self.cmap.nearest_projection(x, y).ok()?;
+            if near.dist > crate::pacing::CHECKPOINT_ZONE_M {
+                return None;
+            }
         }
         // Every checkpoint must sit on the network too: a far-off point
         // would plan a giant connector leg, same failure mode as a bad

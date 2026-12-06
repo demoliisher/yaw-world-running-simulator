@@ -104,10 +104,39 @@ fn female_rules_change_the_cap() {
 #[test]
 fn unplannable_starts_fail_fast() {
     let Some(m) = load_mod() else { return };
-    // Far away: the start guard rejects before any planning.
+    // Far away: the start guard rejects before any planning. (0,0) sits
+    // outside the fence, so the road-distance cap applies.
     let err = simulate(&m, &SimParams::default(), (0.0, 0.0), 1, 1, 0.0)
         .unwrap_err();
     assert!(err.contains("from the nearest road"), "{err}");
+}
+
+/// A start inside the fence but far from any road must plan: the connector
+/// leg absorbs the walk. The spot is a fence vertex pulled halfway to the
+/// ring's centroid — inside by construction, off the road graph in practice.
+#[test]
+fn a_far_start_inside_the_fence_plans() {
+    let Some(m) = load_mod() else { return };
+    assert!(!m.fence_ll.is_empty(), "fixture mod carries a fence");
+    let n = m.fence_ll.len() as f64;
+    let (c_lat, c_lng) = (
+        m.fence_ll.iter().map(|p| p.0).sum::<f64>() / n,
+        m.fence_ll.iter().map(|p| p.1).sum::<f64>() / n,
+    );
+    let (f_lat, f_lng) = m.fence_ll[0];
+    let lat = f_lat + (c_lat - f_lat) * 0.5;
+    let lng = f_lng + (c_lng - f_lng) * 0.5;
+    let rec = simulate_with_points(
+        &m,
+        &SimParams::default(),
+        (lng, lat),
+        &checkpoints_with_fixed_at(4),
+        42,
+        1,
+        0.0,
+    )
+    .expect("a start inside the fence must plan regardless of road distance");
+    assert!(rec.total_m > 1500.0, "above minDistance: {}", rec.total_m);
 }
 
 #[test]

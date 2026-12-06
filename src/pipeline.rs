@@ -120,6 +120,32 @@ fn resolve_target(
     Ok((bounds, target_m))
 }
 
+/// The start guard: anywhere inside the fence is accepted, whatever the
+/// walk to the nearest road costs. Outside the fence the old road-distance
+/// cap applies — an off-campus start has no business planning a run.
+///
+/// The fence ring is (lat, lng) as the mod stores it; the projection works
+/// in metric xy, so the ring is converted once per call. An empty fence
+/// (a mod without one) falls through to the road-distance cap.
+fn guard_start(mod_: &SchoolMod, cmap: &CampusMap, x: f64, y: f64) -> Result<(), String> {
+    let fence_xy: Vec<(f64, f64)> = mod_
+        .fence_ll
+        .iter()
+        .map(|&(lat, lng)| cmap.proj.xy(lng, lat))
+        .collect();
+    if !fence_xy.is_empty() && crate::geo::polygons::point_in_polygon(x, y, &fence_xy) {
+        return Ok(());
+    }
+    let near = cmap.nearest_projection(x, y)?;
+    if near.dist > CHECKPOINT_ZONE_M {
+        return Err(format!(
+            "start is {:.0} m from the nearest road (max {CHECKPOINT_ZONE_M:.0} m)",
+            near.dist
+        ));
+    }
+    Ok(())
+}
+
 /// Simulate one full scoring run from `start_ll` (GCJ-02 lng/lat).
 ///
 /// Bench-only: the five checkpoints are drawn by the session RNG. The record
@@ -127,8 +153,8 @@ fn resolve_target(
 /// the upload-facing path is [`simulate_with_points`].
 ///
 /// One seed determines the whole record: checkpoint picks, stroll wander
-/// and every random draw derive from it. Raises when the start is too far
-/// from the network or unplannable.
+/// and every random draw derive from it. Raises when the start is outside
+/// the fence and too far from the network, or unplannable.
 pub fn simulate(
     mod_: &SchoolMod,
     params: &SimParams,
@@ -140,15 +166,10 @@ pub fn simulate(
     params.validate()?;
     let cmap = mod_to_map(mod_)?;
     let (x, y) = cmap.proj.xy(start_ll.0, start_ll.1);
-    let near = cmap.nearest_projection(x, y)?;
-    if near.dist > CHECKPOINT_ZONE_M {
-        return Err(format!(
-            "start is {:.0} m from the nearest road (max {CHECKPOINT_ZONE_M:.0} m)",
-            near.dist
-        ));
-    }
+    guard_start(mod_, &cmap, x, y)?;
     let (bounds, target) = resolve_target(mod_, sex, target_m)?;
     let mut session = ImmersiveSession::new(&cmap, 60.0, bounds, target, seed);
+    session.set_fence_ll(&mod_.fence_ll);
     session.start((x, y)).ok_or("start does not yield a plannable scoring run")?;
     // start() reveals one checkpoint; the record consumes the complete plan.
     let run = session
@@ -194,15 +215,10 @@ pub fn simulate_with_points(
     }
     let cmap = mod_to_map(mod_)?;
     let (x, y) = cmap.proj.xy(start_ll.0, start_ll.1);
-    let near = cmap.nearest_projection(x, y)?;
-    if near.dist > CHECKPOINT_ZONE_M {
-        return Err(format!(
-            "start is {:.0} m from the nearest road (max {CHECKPOINT_ZONE_M:.0} m)",
-            near.dist
-        ));
-    }
+    guard_start(mod_, &cmap, x, y)?;
     let (bounds, target) = resolve_target(mod_, sex, target_m)?;
     let mut session = ImmersiveSession::new(&cmap, 60.0, bounds, target, seed);
+    session.set_fence_ll(&mod_.fence_ll);
     session
         .start_from_points((x, y), points)
         .ok_or("checkpoints do not yield a plannable scoring run")?;
