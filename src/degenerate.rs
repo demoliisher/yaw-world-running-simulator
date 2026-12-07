@@ -166,7 +166,7 @@ const STEP_DISTANCE_MAX: f64 = 100.0;
 /// coordinates, and the collect engine's scoring reads three of them
 /// (satellites, location type, speed). Drawn by [`blend_row_shape`] for
 /// every record, the mod path and the degenerate path alike.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReceiverCols {
     /// Horizontal accuracy (`radius`), metres.
     pub acc: f64,

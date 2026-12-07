@@ -26,6 +26,7 @@ pub mod pipeline;
 pub mod params;
 pub mod moddata;
 pub mod degenerate;
+pub mod record;
 pub mod ffi;
 #[cfg(feature = "jni-bridge")]
 mod jni;

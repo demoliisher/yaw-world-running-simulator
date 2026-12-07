@@ -3,7 +3,7 @@
 //! Matches Python `pipeline.py`: road graph from the mod, stroll wander,
 //! speed schedule, cadence, altitude, folded into one frozen `RunRecord`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::altitude::{simulated_series, PerpLookup};
 use crate::campus_map::CampusMap;
@@ -17,7 +17,10 @@ use crate::params::SimParams;
 use crate::stroll::build_stroll_path;
 
 /// One finished simulated record: the deliverable the client consumes.
-#[derive(Debug, Clone, Serialize)]
+///
+/// `Deserialize` rides along so a caller can hand a serialized record back into the library
+/// (`ffi::sim_preview_json` reads the record it just generated to judge it against the rules).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     pub school: String,
     pub seed: u64,
@@ -34,6 +37,10 @@ pub struct RunRecord {
     /// The checkpoint long/lat in tag order.
     pub points_ll: Vec<(f64, f64)>,
     pub day_goal_m: f64,
+    /// The caller's sex side, when the caller knows it; the record-shape door
+    /// (`record::sim_record_json`) never judges by sex, so a raw document without the field
+    /// deserialises with the default instead of refusing the whole record.
+    #[serde(default)]
     pub sex: usize,
     /// The track-cruise leg's state: "" (no extension), "over" (target
     /// reached before the track), "transit", "track", "no_track".
@@ -43,7 +50,7 @@ pub struct RunRecord {
 }
 
 /// One reported fix (every 5 s, the official location interval).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fix {
     pub t: f64,
     pub lng: f64,

@@ -440,3 +440,553 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The preview door (`simPreview`): the six stats and their red states the record page shows.
+//
+// The page used to re-derive them in Kotlin (`SimRecordBuilder`'s averages plus
+// `SimulatorViewModel`'s band/window/credited arithmetic). Now the record answers for itself:
+// the caller sends the record `simRun` just answered with, the mod it paced against, and the
+// two facts the library cannot know — the wall clock to stamp the run's start onto, and how
+// much the server has already credited today (that number is the protocol core's to produce,
+// fed through the client; this library and the core stay strangers by design).
+// ---------------------------------------------------------------------------------------------
+
+/// One `{"start":"HH:mm:ss","end":"HH:mm:ss"}` window as seconds-of-day; both edges kept.
+fn clock_span(span: &serde_json::Value) -> Option<(i64, i64)> {
+    let seconds = |key: &str| -> Option<i64> {
+        let text = span.get(key)?.as_str()?;
+        let mut parts = text.splitn(3, ':');
+        let hour: i64 = parts.next()?.parse().ok()?;
+        let minute: i64 = parts.next()?.parse().ok()?;
+        let second: i64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some()
+            || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&minute)
+            || !(0..=59).contains(&second)
+        {
+            return None;
+        }
+        Some(hour * 3600 + minute * 60 + second)
+    };
+    Some((seconds("start")?, seconds("end")?))
+}
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's `days_from_civil`). A `validDate`
+/// edge parses to one of these day counts, so season membership is two integer comparisons.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `"2026-09-15"` → the day count, refusing anything else — the shape is strict (exactly
+/// `YYYY-MM-DD`, zero-padded, the way `LocalDate.parse` accepted it where the Kotlin original
+/// would have thrown), and a malformed date is the door's error.
+fn date_string_to_day(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let year = number(0..4)?;
+    let month = number(5..7)?;
+    let day = number(8..10)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+/// Body of the JNI `simPreview` export.
+///
+/// Request: `{"raw":<the simRun answer>,"mod":<school mod JSON>,"sex":<0|1>,"nowMillis":<the
+/// wall clock>,"alreadyToday":<metres already credited today>,"zoneOffsetSeconds":<UTC offset>,
+/// "inValidTime"?:<bool>,"inValidDate"?:<bool>}`. The answer is the page's six cells and their
+/// verdicts:
+/// `{"distanceMeters","durationSeconds","paceSecondsPerKm","cadenceSpm","creditedMeters",
+/// "startEpochMillis","paceTooSlow","paceTooFast","cadenceTooLow","cadenceTooHigh",
+/// "outsideValidTime","outsideValidDate","qualified"}`, or `{"error":..}` — which also carries
+/// the record's own refusal through when `raw` was itself a refusal.
+///
+/// The rules, verbatim from the Kotlin the numbers came from: pace and cadence compare against
+/// the mod's `policy[sex]` bands (`speedTop`/`speedBottom` min/km floats ×60 into s/km,
+/// `stepTop`/`stepBottom` spm; a missing or zero value means no threshold); the start is judged
+/// against `policy[0].validTime` windows and the season `validDate` (first slot that carries
+/// one), start only, both edges inclusive; the credited mileage is the distance with a failing
+/// band or window scoring 0, the floor (`minDistance`) scoring 0 under it, and the day's
+/// remaining budget (`dayGoal` − already credited) capping the rest. A mod that does not parse
+/// imposes nothing — the same reading the page had while its mod was still loading.
+///
+/// The two `inValid*` keys are the window/season verdicts arriving **as facts** instead of a
+/// second rule read: the protocol core's `modCovers` door is the one implementation of that
+/// rule, and this library stays a stranger to it by design, so the caller computes them there
+/// and hands them in. Both arrive together or neither does; when neither does, the mod's own
+/// windows are parsed here (the self-sufficient fallback, with the strict-refusal semantics).
+pub fn sim_preview_json(input: &str) -> String {
+    let request: serde_json::Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(error) => return err(&format!("invalid input: {error}")),
+    };
+    let raw = match request.get("raw").and_then(serde_json::Value::as_str) {
+        Some(raw) => raw,
+        None => return err("missing raw"),
+    };
+    let now_millis = match request.get("nowMillis").and_then(serde_json::Value::as_i64) {
+        Some(millis) => millis,
+        None => return err("missing nowMillis"),
+    };
+    let zone_offset = match request.get("zoneOffsetSeconds").and_then(serde_json::Value::as_i64) {
+        Some(offset) => offset,
+        None => return err("missing zoneOffsetSeconds"),
+    };
+    let already_today = request
+        .get("alreadyToday")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let sex = request.get("sex").and_then(serde_json::Value::as_u64).unwrap_or(1) as usize;
+    let raw: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(error) => return err(&format!("raw is not valid JSON: {error}")),
+    };
+    if let Some(error) = raw.get("error").and_then(serde_json::Value::as_str) {
+        return err(error);
+    }
+    let record: crate::pipeline::RunRecord = match serde_json::from_value(raw) {
+        Ok(record) => record,
+        Err(error) => return err(&format!("raw is not a RunRecord: {error}")),
+    };
+
+    // The record's own numbers, exactly `SimRecordBuilder.parse`'s: the totals off the
+    // document, the pace from the rounded seconds over the unrounded metres.
+    let distance_meters = record.total_m.round() as i64;
+    let duration_seconds = record.total_sec.round() as i64;
+    let pace_seconds = if record.total_m > 0.0 && duration_seconds > 0 {
+        (duration_seconds as f64 * 1000.0 / record.total_m).round() as i64
+    } else {
+        0
+    };
+    let mut cadence_sum = 0.0;
+    let mut cadence_count = 0i64;
+    for value in &record.cadence_series {
+        if *value > 0.0 {
+            cadence_sum += value;
+            cadence_count += 1;
+        }
+    }
+    let cadence_spm = if cadence_count > 0 {
+        (cadence_sum / cadence_count as f64).round() as i64
+    } else {
+        0
+    };
+    // The submission chain's stamp: start = the caller's clock − the run's truncated length
+    // (`toLong()`, not the rounded total the pace displays — the Kotlin original stamped
+    // truncated and displayed rounded, and the stamp is what the windows judge).
+    let start_epoch_millis = now_millis - (record.total_sec as i64) * 1000;
+
+    // The rule band and windows, read leniently: an unparsable mod imposes nothing.
+    let band = request
+        .get("mod")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let slot = band
+        .as_ref()
+        .and_then(|mod_value| mod_value.get("policy"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|policy| policy.get(sex));
+    let number =
+        |key: &str| slot.and_then(|slot| slot.get(key)).and_then(serde_json::Value::as_f64);
+    // min/km floats ×60 → seconds per kilometre, truncated (`Double.toInt()`), like the page.
+    let pace_bottom = number("speedBottom").filter(|value| *value > 0.0).map(|value| (value * 60.0) as i64);
+    let pace_top = number("speedTop").filter(|value| *value > 0.0).map(|value| (value * 60.0) as i64);
+    let cadence_bottom = number("stepBottom").filter(|value| *value > 0.0).map(|value| value as i64);
+    let cadence_top = number("stepTop").filter(|value| *value > 0.0).map(|value| value as i64);
+    let min_distance = number("minDistance").map(|value| value as i64).unwrap_or(0);
+    let day_goal = number("dayGoal").map(|value| value as i64).unwrap_or(0);
+
+    let pace_too_slow = pace_bottom.is_some_and(|bottom| pace_seconds > bottom);
+    let pace_too_fast = pace_top.is_some_and(|top| pace_seconds < top);
+    let cadence_too_low = cadence_bottom.is_some_and(|bottom| cadence_spm < bottom);
+    let cadence_too_high = cadence_top.is_some_and(|top| cadence_spm > top);
+
+    // The admission verdicts: in as facts when the caller computed them through the protocol
+    // core's `modCovers` (the one rule read); parsed here only when neither key came in.
+    let passed_in_time = request.get("inValidTime").and_then(serde_json::Value::as_bool);
+    let passed_in_date = request.get("inValidDate").and_then(serde_json::Value::as_bool);
+    let verdicts: Result<(Option<bool>, Option<bool>), String> = match (passed_in_time, passed_in_date) {
+        (Some(time), Some(date)) => Ok((Some(time), Some(date))),
+        (None, None) => {
+            // Windows: start only, both edges inclusive, the device's offset applied. A window
+            // that cannot parse is refused — the page had no reading for one either.
+            let time_of_day = (start_epoch_millis + zone_offset * 1000).rem_euclid(86_400_000) / 1000;
+            let local_day = (start_epoch_millis + zone_offset * 1000).div_euclid(86_400_000);
+            let windows: Result<Vec<(i64, i64)>, String> = band
+                .as_ref()
+                .and_then(|mod_value| mod_value.get("policy"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|policy| policy.first())
+                .and_then(|slot| slot.get("validTime"))
+                .and_then(serde_json::Value::as_array)
+                .map(|spans| {
+                    spans
+                        .iter()
+                        .map(|span| {
+                            clock_span(span).ok_or_else(|| {
+                                "validTime span is not {\"start\":\"HH:mm:ss\",\"end\":\"HH:mm:ss\"}".to_string()
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or(Ok(Vec::new()));
+            let windows = match windows {
+                Ok(windows) => windows,
+                Err(cause) => return err(&cause),
+            };
+            let inside_valid_time = if windows.is_empty() {
+                None
+            } else {
+                Some(windows.iter().any(|(start, end)| time_of_day >= *start && time_of_day <= *end))
+            };
+            let season: Result<Option<(i64, i64)>, String> = band
+                .as_ref()
+                .and_then(|mod_value| mod_value.get("policy"))
+                .and_then(serde_json::Value::as_array)
+                .map(|policy| {
+                    let mut found = None;
+                    for slot in policy {
+                        let Some(span) = slot.get("validDate") else { continue };
+                        let start = span
+                            .get("start")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("validDate.start is missing")?;
+                        let end = span
+                            .get("end")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("validDate.end is missing")?;
+                        let start = date_string_to_day(start)
+                            .ok_or_else(|| format!("validDate.start is not YYYY-MM-DD: {start}"))?;
+                        let end = date_string_to_day(end)
+                            .ok_or_else(|| format!("validDate.end is not YYYY-MM-DD: {end}"))?;
+                        found = Some((start, end));
+                        break;
+                    }
+                    Ok::<Option<(i64, i64)>, String>(found)
+                })
+                .unwrap_or(Ok(None));
+            let season = match season {
+                Ok(season) => season,
+                Err(cause) => return err(&cause),
+            };
+            let inside_valid_date = season.map(|(start, end)| local_day >= start && local_day <= end);
+            Ok((inside_valid_time, inside_valid_date))
+        }
+        _ => return err("inValidTime and inValidDate come together"),
+    };
+    let (inside_valid_time, inside_valid_date) = match verdicts {
+        Ok(pair) => pair,
+        Err(cause) => return err(&cause),
+    };
+    let outside_valid_time = inside_valid_time == Some(false);
+    let outside_valid_date = inside_valid_date == Some(false);
+
+    // The credited mileage: a failing band or window scores nothing, then the floor, then the
+    // day's remaining budget (`SimulatorViewModel.creditedMeters`, line for line).
+    let disqualified = pace_too_slow
+        || pace_too_fast
+        || cadence_too_low
+        || cadence_too_high
+        || outside_valid_time
+        || outside_valid_date;
+    let credited = if disqualified {
+        0
+    } else if min_distance > 0 && distance_meters < min_distance {
+        0
+    } else if day_goal <= 0 {
+        distance_meters
+    } else {
+        distance_meters.min((day_goal - already_today).max(0))
+    };
+
+    json!({
+        "distanceMeters": distance_meters,
+        "durationSeconds": duration_seconds,
+        "paceSecondsPerKm": pace_seconds,
+        "cadenceSpm": cadence_spm,
+        "creditedMeters": credited,
+        "startEpochMillis": start_epoch_millis,
+        "paceTooSlow": pace_too_slow,
+        "paceTooFast": pace_too_fast,
+        "cadenceTooLow": cadence_too_low,
+        "cadenceTooHigh": cadence_too_high,
+        "outsideValidTime": outside_valid_time,
+        "outsideValidDate": outside_valid_date,
+        "qualified": !disqualified,
+    })
+    .to_string()
+}
+
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const OFFSET: i64 = 8 * 3600; // UTC+8
+
+    /// Days from 1970-01-01 to a civil date (same formula the door uses).
+    fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+        let y = year - i64::from(month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    /// `2026-12-06T<time>` in UTC+8, as epoch millis.
+    fn at(time: &str) -> i64 {
+        let mut parts = time.split(':');
+        let hour: i64 = parts.next().unwrap().parse().unwrap();
+        let minute: i64 = parts.next().unwrap().parse().unwrap();
+        let second: i64 = parts.next().unwrap_or("0").parse().unwrap();
+        days_from_civil(2026, 12, 6) * 86_400_000 - OFFSET * 1000
+            + (hour * 3600 + minute * 60 + second) * 1000
+    }
+
+    fn mod_value() -> Value {
+        json!({
+            "meta": {"school": "Test School"},
+            "policy": [
+                {"dayGoal": 5000.0, "minDistance": 1000,
+                 "speedTop": 2.17, "speedBottom": 10.0, "stepTop": 300, "stepBottom": 60,
+                 "validDate": {"start": "2026-09-15", "end": "2026-12-27"},
+                 "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
+                {"dayGoal": 8000.0, "minDistance": 1500,
+                 "speedTop": 2.0, "speedBottom": 9.0, "stepTop": 280, "stepBottom": 70,
+                 "validDate": {"start": "2026-09-15", "end": "2026-12-27"},
+                 "validTime": [{"start": "06:00:00", "end": "21:00:00"}]}
+            ],
+            "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
+            "roads": {"features": [
+                {"type": "Feature", "properties": {"desc": "road"},
+                 "geometry": {"type": "LineString",
+                              "coordinates": [[113.40, 22.40], [113.41, 22.41]]}}
+            ]}
+        })
+    }
+
+    /// One finished-looking record: 5 km in 30:00 = 360 s/km, cadence per case.
+    fn raw_record(total_m: f64, total_sec: f64, cadence: Value) -> String {
+        json!({
+            "school": "Test School",
+            "seed": 42u64,
+            "total_m": total_m,
+            "total_sec": total_sec,
+            "fixes": [
+                {"t": 0.0, "lng": 113.41, "lat": 22.47, "steps": 0},
+                {"t": 5.0, "lng": 113.4101, "lat": 22.4701, "steps": 40}
+            ],
+            "pace_series": [2.0],
+            "cadence_series": cadence,
+            "stamina_series": [1.0],
+            "points_ll": [[113.41, 22.47]],
+            "day_goal_m": 8000.0,
+            "sex": 1,
+            "limit_state": "",
+            "track_m": 0.0
+        })
+        .to_string()
+    }
+
+    fn preview(raw: String, mod_text: &str, sex: usize, now: i64, already: i64) -> Value {
+        let request = json!({
+            "raw": raw,
+            "mod": mod_text,
+            "sex": sex,
+            "nowMillis": now,
+            "alreadyToday": already,
+            "zoneOffsetSeconds": OFFSET,
+        });
+        serde_json::from_str(&sim_preview_json(&request.to_string())).expect("one JSON document")
+    }
+
+    #[test]
+    fn a_clean_run_qualifies_with_every_cell_filled() {
+        let now = at("14:00:00");
+        // 30:00 over 5 km = 360 s/km pace; cadence 170; start = 14:00 − 30:00 = 13:30.
+        let answer = preview(
+            raw_record(5000.0, 1800.0, json!([160.0, 180.0])),
+            &mod_value().to_string(),
+            1,
+            now,
+            0,
+        );
+        assert_eq!(answer["distanceMeters"], 5000);
+        assert_eq!(answer["durationSeconds"], 1800);
+        assert_eq!(answer["paceSecondsPerKm"], 360);
+        assert_eq!(answer["cadenceSpm"], 170);
+        assert_eq!(answer["creditedMeters"], 5000);
+        assert_eq!(answer["startEpochMillis"], at("13:30:00"));
+        assert_eq!(answer["qualified"], true);
+        assert_eq!(answer["outsideValidTime"], false);
+        assert_eq!(answer["outsideValidDate"], false);
+    }
+
+    #[test]
+    fn the_daily_cap_clips_against_what_is_already_credited() {
+        let now = at("14:00:00");
+        let raw = raw_record(5000.0, 1800.0, json!([170.0]));
+        // Male cap 8000 − 4000 already today.
+        let answer = preview(raw.clone(), &mod_value().to_string(), 1, now, 4000);
+        assert_eq!(answer["creditedMeters"], 4000);
+        // Sex 0's cap is 5000: 5000 − 4000 leaves 1000.
+        let answer = preview(raw, &mod_value().to_string(), 0, now, 4000);
+        assert_eq!(answer["creditedMeters"], 1000);
+    }
+
+    #[test]
+    fn the_floor_scores_a_short_run_nothing() {
+        let now = at("14:00:00");
+        // Male floor 1500: 1499 m scores 0 — but the run still qualifies; the button greys on
+        // credited 0 while the cells keep their ink.
+        let answer = preview(raw_record(1499.0, 600.0, json!([170.0])), &mod_value().to_string(), 1, now, 0);
+        assert_eq!(answer["creditedMeters"], 0);
+        assert_eq!(answer["qualified"], true);
+    }
+
+    #[test]
+    fn a_failing_band_scores_zero_and_flags_the_cell() {
+        let now = at("14:00:00");
+        let mod_text = mod_value().to_string();
+        // 60:00 over 5 km = 720 s/km, slower than the male slow bound 9.0 ×60 = 540.
+        let answer = preview(raw_record(5000.0, 3600.0, json!([170.0])), &mod_text, 1, now, 0);
+        assert_eq!(answer["paceTooSlow"], true);
+        assert_eq!(answer["qualified"], false);
+        assert_eq!(answer["creditedMeters"], 0);
+        // 500 s over 5 km = 100 s/km, faster than the fast bound 2.0 ×60 = 120.
+        let answer = preview(raw_record(5000.0, 500.0, json!([170.0])), &mod_text, 1, now, 0);
+        assert_eq!(answer["paceTooFast"], true);
+        // Cadence 50/55 → 52, under the male bottom 70.
+        let answer = preview(raw_record(5000.0, 1800.0, json!([50.0, 55.0])), &mod_text, 1, now, 0);
+        assert_eq!(answer["cadenceTooLow"], true);
+        // Cadence 290 above the male top 280.
+        let answer = preview(raw_record(5000.0, 1800.0, json!([290.0])), &mod_text, 1, now, 0);
+        assert_eq!(answer["cadenceTooHigh"], true);
+    }
+
+    #[test]
+    fn the_windows_judge_the_start_only() {
+        let mod_text = mod_value().to_string();
+        // Start 05:59:59 (run ends 06:29:59): outside the 06:00 window.
+        let answer = preview(raw_record(5000.0, 1800.0, json!([170.0])), &mod_text, 1, at("06:29:59"), 0);
+        assert_eq!(answer["outsideValidTime"], true);
+        assert_eq!(answer["creditedMeters"], 0);
+        // Start exactly 06:00:00: both edges inclusive.
+        let answer = preview(raw_record(5000.0, 1800.0, json!([170.0])), &mod_text, 1, at("06:30:00"), 0);
+        assert_eq!(answer["outsideValidTime"], false);
+        // Season: 2026-12-06 is inside 09-15..12-27; a start on 2026-12-28 is not.
+        let now = at("06:30:00") + 22 * 86_400_000;
+        let answer = preview(raw_record(5000.0, 1800.0, json!([170.0])), &mod_text, 1, now, 0);
+        assert_eq!(answer["outsideValidDate"], true);
+    }
+
+    #[test]
+    fn a_missing_mod_imposes_nothing() {
+        let now = at("14:00:00");
+        let answer = preview(raw_record(5000.0, 1800.0, json!([170.0])), "", 1, now, 0);
+        assert_eq!(answer["creditedMeters"], 5000);
+        assert_eq!(answer["qualified"], true);
+        assert_eq!(answer["outsideValidTime"], false);
+    }
+
+    #[test]
+    fn the_records_own_refusal_carries_through() {
+        let request = json!({
+            "raw": json!({"error": "start outside the fence"}).to_string(),
+            "mod": mod_value().to_string(),
+            "sex": 1,
+            "nowMillis": at("14:00:00"),
+            "alreadyToday": 0,
+            "zoneOffsetSeconds": OFFSET,
+        });
+        let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+        assert_eq!(answer["error"], "start outside the fence");
+    }
+
+    #[test]
+    fn malformed_windows_and_dates_are_refused_not_swallowed() {
+        let now = at("14:00:00");
+        let raw = raw_record(5000.0, 1800.0, json!([170.0]));
+        let mut broken = mod_value();
+        broken["policy"][0]["validTime"] = json!([{"start": "6am", "end": "21:00:00"}]);
+        let request = json!({
+            "raw": raw, "mod": broken.to_string(), "sex": 1,
+            "nowMillis": now, "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
+        });
+        let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+        assert!(answer["error"].as_str().unwrap().contains("validTime"));
+        let mut broken = mod_value();
+        broken["policy"][0]["validDate"] = json!({"start": "2026-9-15", "end": "2026-12-27"});
+        let request = json!({
+            "raw": raw, "mod": broken.to_string(), "sex": 1,
+            "nowMillis": now, "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
+        });
+        let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+        assert!(answer["error"].is_string(), "a malformed date is the door's error");
+    }
+
+    #[test]
+    fn missing_required_keys_name_themselves() {
+        for (request, expected) in [
+            (json!({}), "missing raw"),
+            (json!({"raw": "{}"}), "missing nowMillis"),
+            (json!({"raw": "{}", "nowMillis": 0}), "missing zoneOffsetSeconds"),
+        ] {
+            let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+            assert_eq!(answer["error"], expected, "request: {request}");
+        }
+    }
+
+    /// The verdicts can arrive as facts from the protocol core's `modCovers` — then the mod's
+    /// own windows are never parsed here, even when they would refuse.
+    #[test]
+    fn passed_in_verdicts_replace_the_mod_read() {
+        let now = at("14:00:00");
+        let raw = raw_record(5000.0, 1800.0, json!([170.0]));
+        let mod_text = mod_value().to_string();
+        let request = json!({
+            "raw": raw, "mod": mod_text, "sex": 1,
+            "nowMillis": now, "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
+            "inValidTime": false, "inValidDate": true,
+        });
+        let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+        assert_eq!(answer["outsideValidTime"], true);
+        assert_eq!(answer["outsideValidDate"], false);
+        assert_eq!(answer["creditedMeters"], 0);
+        assert_eq!(answer["qualified"], false);
+        // Tri-state in: `null` (no threshold) is not outside.
+        let request = json!({
+            "raw": raw, "mod": mod_text, "sex": 1,
+            "nowMillis": now, "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
+            "inValidTime": true, "inValidDate": true,
+        });
+        let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+        assert_eq!(answer["outsideValidTime"], false);
+        assert_eq!(answer["qualified"], true);
+        assert_eq!(answer["creditedMeters"], 5000);
+    }
+
+    #[test]
+    fn a_lone_passed_in_verdict_is_a_request_error() {
+        let request = json!({
+            "raw": raw_record(5000.0, 1800.0, json!([170.0])), "mod": mod_value().to_string(), "sex": 1,
+            "nowMillis": at("14:00:00"), "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
+            "inValidTime": true,
+        });
+        let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
+        assert_eq!(answer["error"], "inValidTime and inValidDate come together");
+    }
+}

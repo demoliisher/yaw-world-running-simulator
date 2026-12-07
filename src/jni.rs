@@ -32,6 +32,38 @@ pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSimulator_simRun(
     jstr(&mut env, &crate::ffi::sim_run_json(&input))
 }
 
+/// The record page's preview: the six stats and their red states out of a finished record —
+/// see `ffi::sim_preview_json`.
+/// Java signature: String simPreview(String requestJson)
+#[no_mangle]
+pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSimulator_simPreview(
+    mut env: JNIEnv,
+    _class: JClass,
+    request: JString,
+) -> jstring {
+    let input = env
+        .get_string(&request)
+        .map(String::from)
+        .unwrap_or_default();
+    jstr(&mut env, &crate::ffi::sim_preview_json(&input))
+}
+
+/// A finished record into the app-record shape (samples and the two 10-second column arrays) —
+/// see `record::sim_record_json`.
+/// Java signature: String simRecord(String requestJson)
+#[no_mangle]
+pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSimulator_simRecord(
+    mut env: JNIEnv,
+    _class: JClass,
+    request: JString,
+) -> jstring {
+    let input = env
+        .get_string(&request)
+        .map(String::from)
+        .unwrap_or_default();
+    jstr(&mut env, &crate::record::sim_record_json(&input))
+}
+
 /// Version string: `<package version>+<12 hex of the library source hash>`.
 /// Java signature: String version()
 #[no_mangle]
