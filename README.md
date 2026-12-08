@@ -29,7 +29,7 @@ parsing layer; this library takes GCJ-02 only. `is_fixed` points sort last (the 
 | Artifact | Use |
 | --- | --- |
 | `simulator` lib crate | Rust programs depend on it directly with `cargo` (e.g. the desktop yaw-world-windows) |
-| `libsimulator.so` + the app's `NativeSimulator` | The Android client yaw-world-android: the JNI door built with `--features jni-bridge`, entries `simRun` and `version`; the request/answer documents are documented in `src/ffi.rs`. A mod without a roads segment is answered by the degenerate tour (fence + checkpoints) in the same record shape |
+| `libsimulator.so` + the app's `NativeSimulator` | The Android client yaw-world-android: the JNI door built with `--features jni-bridge`, entries `simRun` and `version`; the request/answer documents are documented in `src/ffi.rs`. A mod without a roads segment is refused (`mod: mod has no roads`): the record generator needs a road network to plan through |
 | `yaw-world-running-simulator-cli` binary | Scripted use: `--mod + --start + --seed` in, RunRecord JSON out |
 
 ## CLI usage
@@ -114,7 +114,7 @@ section (local planning notes, not published).
 ## Development
 
 ```bash
-cargo test          # 48 tests: unit + real-mod integration
+cargo test          # 56 tests: unit + real-mod integration
 cargo build --release
 
 # Android artifact (working directory: this repository); the artifact contract and version-string

@@ -25,7 +25,7 @@ pub mod immersive;
 pub mod pipeline;
 pub mod params;
 pub mod moddata;
-pub mod degenerate;
+pub mod receiver;
 pub mod record;
 pub mod ffi;
 #[cfg(feature = "jni-bridge")]
@@ -37,4 +37,4 @@ pub use moddata::SchoolMod;
 pub use models::{DEFAULT_CHECKPOINT_RADIUS_M, SimCheckpoint};
 pub use params::SimParams;
 pub use pipeline::{simulate, simulate_full, simulate_with_points, RunRecord};
-pub use degenerate::{build_degenerate, DegenerateFix, DegeneratePlan};
+pub use receiver::{blend_row_shape, ReceiverCols};

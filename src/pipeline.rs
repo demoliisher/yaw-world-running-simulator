@@ -14,6 +14,7 @@ use crate::pacing::{
     anchor_stations_of, slow_stations_of, SpeedScheduler, CHECKPOINT_ZONE_M, DT_SEC,
 };
 use crate::params::SimParams;
+use crate::receiver::{blend_row_shape, degree_hop_meters, radius_m, satellites_for, ReceiverCols, ShapeTarget};
 use crate::stroll::build_stroll_path;
 
 /// One finished simulated record: the deliverable the client consumes.
@@ -57,13 +58,12 @@ pub struct Fix {
     pub lat: f64,
     pub alt: Option<f64>,
     pub steps: i64,
-    /// The receiver's columns, written by [`degenerate::blend_row_shape`] on
-    /// every record (the mod path and the degenerate path both pass through
-    /// it): accuracy, per-hop speed, satellites, row type, GPS status,
-    /// location type, screen state, latched step distance. `None` only in
-    /// pre-shape intermediate states.
+    /// The receiver's columns, written by [`receiver::blend_row_shape`] on
+    /// every record: accuracy, per-hop speed, satellites, row type, GPS
+    /// status, location type, screen state, latched step distance. `None`
+    /// only in pre-shape intermediate states.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub receiver: Option<crate::degenerate::ReceiverCols>,
+    pub receiver: Option<ReceiverCols>,
 }
 
 impl RunRecord {
@@ -83,7 +83,7 @@ impl RunRecord {
 /// level, the receiver columns in the `receiver` option. `None` is a
 /// pre-shape state; the shape pass itself always runs on a vector whose
 /// receivers were pre-filled, so the unwrap cannot fire.
-impl crate::degenerate::ShapeTarget for Fix {
+impl ShapeTarget for Fix {
     fn lat(&self) -> f64 {
         self.lat
     }
@@ -94,11 +94,11 @@ impl crate::degenerate::ShapeTarget for Fix {
         self.lat = lat;
         self.lng = lng;
     }
-    fn receiver(&mut self) -> &mut crate::degenerate::ReceiverCols {
+    fn receiver(&mut self) -> &mut ReceiverCols {
         self.receiver.as_mut().expect("shape pass needs pre-filled receiver columns")
     }
     fn hop_meters(lng1: f64, lat1: f64, lng2: f64, lat2: f64) -> f64 {
-        crate::degenerate::degree_hop_meters(lng1, lat1, lng2, lat2)
+        degree_hop_meters(lng1, lat1, lng2, lat2)
     }
 }
 
@@ -327,9 +327,8 @@ fn assemble(
     let (pace_series, cadence_series, stamina_series, fixes) = match &plan {
         Some(p) => {
             let mut fixes = fold_fixes(p, &walked, &alt_series, cmap);
-            // The receiver columns ride on top of the finished geometry, the
-            // mod path and the degenerate path alike (same real-device
-            // distributions, same RNG conventions).
+            // The receiver columns ride on top of the finished geometry with
+            // the real-device distributions and RNG conventions.
             apply_receiver_shape(&mut fixes, schedule_seed);
             (
                 p.speed.iter().map(|s| s / DT_SEC).collect(),
@@ -371,7 +370,7 @@ fn apply_receiver_shape(fixes: &mut [Fix], schedule_seed: u64) {
     }
     let len = fixes.len();
     for (i, fix) in fixes.iter_mut().enumerate() {
-        fix.receiver = Some(crate::degenerate::ReceiverCols::defaults(i, len));
+        fix.receiver = Some(ReceiverCols::defaults(i, len));
     }
     // Pre-shape accuracy/satellites for the moving fixes: accepted rows
     // keep what they were given (the shape pass only overwrites the rows it
@@ -379,10 +378,10 @@ fn apply_receiver_shape(fixes: &mut [Fix], schedule_seed: u64) {
     let mut rng = crate::stroll::StrollRng::new(schedule_seed ^ 0x3D77);
     for fix in fixes.iter_mut().skip(1) {
         let recv = fix.receiver.as_mut().expect("just filled");
-        recv.acc = crate::degenerate::radius_m(&mut rng);
-        recv.sats = crate::degenerate::satellites_for(&mut rng);
+        recv.acc = radius_m(&mut rng);
+        recv.sats = satellites_for(&mut rng);
     }
-    crate::degenerate::blend_row_shape(fixes, &mut rng);
+    blend_row_shape(fixes, &mut rng);
 }
 
 fn clean_path(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {    let mut clean = vec![];

@@ -4,7 +4,6 @@
 
 use std::io::Write;
 
-use simulator::degenerate::{build_degenerate, DegeneratePlan};
 use simulator::moddata::SchoolMod;
 use simulator::params::SimParams;
 use simulator::pipeline::{simulate, simulate_with_points};
@@ -21,20 +20,12 @@ fn main() {
     let mut target_m: f64 = 0.0;
     let mut out_path: Option<String> = None;
     let mut points_path: Option<String> = None;
-    // Degenerate mode: fence + checkpoints instead of a mod.
-    let mut fence_path: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--mod" => {
                 mod_path = Some(args.get(i + 1).cloned().unwrap_or_default());
-                i += 2;
-            }
-            "--fence" => {
-                // Degenerate mode: JSON file {"fence": [[lng,lat],…],
-                // "checkpoints": [[lng,lat],…], "target": metres}.
-                fence_path = Some(args.get(i + 1).cloned().unwrap_or_default());
                 i += 2;
             }
             "--start" => {
@@ -77,14 +68,8 @@ fn main() {
         }
     }
 
-    // Degenerate mode: no mod, fence ring + mandatory checkpoints + target.
-    if let Some(path) = fence_path {
-        run_degenerate(&path, seed, &out_path);
-        return;
-    }
-
     let mod_path = mod_path.unwrap_or_else(|| {
-        eprintln!("--mod <path> (or --fence <path>) is required");
+        eprintln!("--mod <path> is required");
         std::process::exit(2);
     });
     let start = start.unwrap_or_else(|| {
@@ -157,78 +142,6 @@ fn parse_start(s: &str) -> Option<(f64, f64)> {
     Some((lng, lat))
 }
 
-/// Degenerate mode: read the fence document, build the fixes, write them.
-///
-/// `{"fence": [[lng,lat],…], "checkpoints": [[lng,lat],…], "target": 3000}`
-/// — the fence ring closed or open (either is accepted), the mandatory
-/// checkpoints in visit order, the mileage target. The output is the fix
-/// array itself (relative-t timestamps in seconds); the caller stamps
-/// absolute wall time when assembling the packet.
-fn run_degenerate(path: &str, seed: u64, out_path: &Option<String>) {
-    #[derive(serde::Deserialize)]
-    struct RawFence {
-        fence: Vec<(f64, f64)>,
-        checkpoints: Vec<(f64, f64)>,
-        target: f64,
-    }
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("fence load failed: {path}: {e}");
-            std::process::exit(1);
-        }
-    };
-    let raw: RawFence = match serde_json::from_str(&text) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("fence parse failed: {e}");
-            std::process::exit(1);
-        }
-    };
-    // Accept a closed ring (first vertex repeated) by dropping the dupe.
-    let mut fence = raw.fence;
-    if fence.len() > 1 {
-        let first = fence[0];
-        let last = fence[fence.len() - 1];
-        if (first.0 - last.0).abs() < 1e-9 && (first.1 - last.1).abs() < 1e-9 {
-            fence.pop();
-        }
-    }
-    let plan = DegeneratePlan {
-        fence_gcj02: fence,
-        checkpoints_gcj02: raw.checkpoints,
-        target_m: raw.target,
-        seed,
-    };
-    match build_degenerate(&plan, &SimParams::default()) {
-        Ok(fixes) => {
-            let json = serde_json::to_string_pretty(&fixes).expect("fixes serialise");
-            match out_path {
-                Some(out) => {
-                    if let Err(e) = std::fs::write(out, &json) {
-                        eprintln!("write failed: {e}");
-                        std::process::exit(1);
-                    }
-                    eprintln!(
-                        "wrote {out} ({} fixes, {:.1} min)",
-                        fixes.len(),
-                        fixes.len() as f64 * 5.0 / 60.0
-                    );
-                }
-                None => {
-                    let mut stdout = std::io::stdout();
-                    let _ = stdout.write_all(json.as_bytes());
-                    let _ = stdout.write_all(b"\n");
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("degenerate build failed: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
 /// The --points file shape: a bare array of the client's parsed checkpoints.
 /// One `is_fixed: true` per round; `gcj02` is `[lng, lat]`.
 fn load_points(path: &str) -> Result<Vec<SimCheckpoint>, String> {
@@ -272,13 +185,9 @@ fn print_help() {
         "yaw-world-running-simulator-cli -- school mod scoring-run simulator\n\
          \n\
          Options:\n\
-         \x20 --mod <path>          the collected mod JSON (required without --fence)\n\
-         \x20 --start lng,lat       GCJ-02 start point (required without --fence)\n\
+         \x20 --mod <path>          the collected mod JSON (required; it must carry roads)\n\
+         \x20 --start lng,lat       GCJ-02 start point (required)\n\
          \x20 --points <path>       checkpoint JSON (upload-facing); omit for the bench RNG\n\
-         \x20 --fence <path>        degenerate mode: no mod, fence-only geometry. The file is\n\
-         \x20                       {{\"fence\": [[lng,lat],…], \"checkpoints\": [[lng,lat],…],\n\
-         \x20                       \"target\": metres}}; the output is the fix array with\n\
-         \x20                       relative-t seconds (stamp wall time at packet assembly)\n\
          \x20 --seed <u64>          the record's seed (default 0)\n\
          \x20 --gender male|female  default male (mapped to the server's sex: female=0, male=1)\n\
          \x20 --target <metres>    mileage target (rules bounds checked; 0 = checkpoints only)\n\

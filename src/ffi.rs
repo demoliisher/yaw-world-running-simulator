@@ -95,16 +95,12 @@ pub fn sim_run_json(input: &str) -> String {
         Ok(params) => params,
         Err(message) => return err(&message),
     };
+    // A mod without a road network cannot be planned through: there is nothing to walk on. The
+    // campus needs a mod carrying `roads` before the simulator can produce a record for it.
+    // `SchoolMod`'s own sentences already name what is missing, so they pass through as-is.
     let record = match crate::SchoolMod::from_value(&mod_value) {
         Ok(m) => crate::simulate_with_points(&m, &params, start, &points, seed, sex, target),
-        Err(error) => {
-            if has_usable_roads(&mod_value) {
-                return err(&format!("mod: {error}"));
-            }
-            // A campus without published roads: the fence tour over the checkpoints, assembled
-            // in the same RunRecord shape the mod path answers with.
-            degenerate_record(&mod_value, &params, &points, seed, sex, target)
-        }
+        Err(error) => return err(&error),
     };
     match record {
         Ok(record) => match serde_json::to_string(&record) {
@@ -113,70 +109,6 @@ pub fn sim_run_json(input: &str) -> String {
         },
         Err(error) => err(&error),
     }
-}
-
-/// Whether the mod document carries a non-empty `roads.features` array.
-fn has_usable_roads(mod_value: &serde_json::Value) -> bool {
-    mod_value
-        .get("roads")
-        .and_then(|roads| roads.get("features"))
-        .and_then(|features| features.as_array())
-        .map(|features| !features.is_empty())
-        .unwrap_or(false)
-}
-
-/// The degenerate path's record out of a road-less mod: its fence and school name, the request's
-/// checkpoints, target, seed and sex, and the mod's policy slot for the daily goal.
-///
-/// The start point is the mod path's; this path tours the checkpoints inside the fence and has no
-/// road to start from, so the plan carries no start.
-fn degenerate_record(
-    mod_value: &serde_json::Value,
-    params: &crate::SimParams,
-    points: &[crate::SimCheckpoint],
-    seed: u64,
-    sex: usize,
-    target: f64,
-) -> Result<crate::pipeline::RunRecord, String> {
-    let school = mod_value
-        .get("meta")
-        .and_then(|meta| meta.get("school"))
-        .and_then(|school| school.as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if school.is_empty() {
-        return Err("mod has no meta.school name".to_string());
-    }
-    let fence = mod_value
-        .get("fence")
-        .and_then(|fence| fence.get("points"))
-        .and_then(|points| points.as_array())
-        .ok_or_else(|| "fence has no points".to_string())?;
-    let mut fence_ll = Vec::with_capacity(fence.len());
-    for point in fence {
-        let arr = point
-            .as_array()
-            .filter(|arr| arr.len() >= 2)
-            .ok_or_else(|| "fence points malformed".to_string())?;
-        let lat = arr[0].as_f64().ok_or_else(|| "fence points malformed".to_string())?;
-        let lng = arr[1].as_f64().ok_or_else(|| "fence points malformed".to_string())?;
-        fence_ll.push((lng, lat));
-    }
-    let day_goal_m = mod_value
-        .get("policy")
-        .and_then(|policy| policy.as_array())
-        .and_then(|policy| policy.get(sex))
-        .and_then(|slot| crate::moddata::RunRules::from_value(slot).ok())
-        .map(|rules| rules.day_goal_m)
-        .unwrap_or(0.0);
-    let plan = crate::degenerate::DegeneratePlan {
-        fence_gcj02: fence_ll,
-        checkpoints_gcj02: points.iter().map(|point| point.gcj02).collect(),
-        target_m: target,
-        seed,
-    };
-    crate::degenerate::build_degenerate_record(&plan, params, &school, sex, day_goal_m)
 }
 
 /// The sim's parameter overrides out of a `simRun` request, or the defaults when the caller sent
@@ -306,7 +238,7 @@ mod tests {
                 let mut r = request();
                 r["mod"] = json!({"meta": {"school": "x"}});
                 r
-            }, "fence has no points"),
+            }, "mod has no policy"),
             ({
                 let mut r = request();
                 r.as_object_mut().unwrap().remove("start");
@@ -354,23 +286,15 @@ mod tests {
     }
 
     #[test]
-    fn a_road_less_mod_runs_the_degenerate_tour() {
+    fn a_road_less_mod_is_refused() {
         let mut request = request();
-        // No roads: the degenerate path takes over (fence + checkpoints).
+        // No roads: there is no network to plan a run through, so the door names what is missing.
         request["mod"].as_object_mut().unwrap().remove("roads");
-        request["targetM"] = json!(1500.0);
-        let answer: Value = serde_json::from_str(&sim_run_json(&request.to_string()))
-            .expect("the door answers one JSON document");
-        assert!(answer.get("error").is_none(), "answer: {answer}");
-        let fixes = answer["fixes"].as_array().expect("fixes");
-        assert!(fixes.len() > 1);
-        assert!(fixes[0]["steps"].is_i64(), "fixes carry cumulative steps");
+        let answer = refusal(&request);
         assert!(
-            answer["total_m"].as_f64().unwrap() > 1000.0,
-            "the tour reaches the target"
+            answer.contains("mod has no roads"),
+            "road-less mod should be refused by name, got {answer:?}"
         );
-        assert_eq!(answer["school"], "Test School");
-        assert_eq!(answer["day_goal_m"].as_f64().unwrap(), 8000.0);
     }
 
     #[test]
