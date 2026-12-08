@@ -181,10 +181,9 @@ mod tests {
     fn mod_value() -> Value {
         json!({
             "meta": {"school": "Test School"},
-            "policy": [
-                {"dayGoal": 5000.0, "minDistance": 1000},
-                {"dayGoal": 8000.0, "minDistance": 1500}
-            ],
+            "policy": {
+                "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]]
+            },
             "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
             "roads": {"features": [
                 {"type": "Feature", "properties": {"desc": "road"},
@@ -238,7 +237,7 @@ mod tests {
                 let mut r = request();
                 r["mod"] = json!({"meta": {"school": "x"}});
                 r
-            }, "mod has no policy"),
+            }, "mod policy must be the folded policy object"),
             ({
                 let mut r = request();
                 r.as_object_mut().unwrap().remove("start");
@@ -376,10 +375,11 @@ mod tests {
 // fed through the client; this library and the core stay strangers by design).
 // ---------------------------------------------------------------------------------------------
 
-/// One `{"start":"HH:mm:ss","end":"HH:mm:ss"}` window as seconds-of-day; both edges kept.
+/// One `["HH:mm:ss","HH:mm:ss"]` window as seconds-of-day; both edges kept.
 fn clock_span(span: &serde_json::Value) -> Option<(i64, i64)> {
-    let seconds = |key: &str| -> Option<i64> {
-        let text = span.get(key)?.as_str()?;
+    let pair = span.as_array().filter(|a| a.len() == 2)?;
+    let seconds = |value: &serde_json::Value| -> Option<i64> {
+        let text = value.as_str()?;
         let mut parts = text.splitn(3, ':');
         let hour: i64 = parts.next()?.parse().ok()?;
         let minute: i64 = parts.next()?.parse().ok()?;
@@ -393,11 +393,13 @@ fn clock_span(span: &serde_json::Value) -> Option<(i64, i64)> {
         }
         Some(hour * 3600 + minute * 60 + second)
     };
-    Some((seconds("start")?, seconds("end")?))
+
+    Some((seconds(pair.first()?)?, seconds(pair.get(1)?)?))
 }
 
-/// Days from 1970-01-01 to a civil date (Howard Hinnant's `days_from_civil`). A `validDate`
-/// edge parses to one of these day counts, so season membership is two integer comparisons.
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's `days_from_civil`). A
+/// `semesterWindows` edge parses to one of these day counts, so season membership is two
+/// integer comparisons.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
@@ -437,12 +439,13 @@ fn date_string_to_day(text: &str) -> Option<i64> {
 /// the record's own refusal through when `raw` was itself a refusal.
 ///
 /// The rules, verbatim from the Kotlin the numbers came from: pace and cadence compare against
-/// the mod's `policy[sex]` bands (`speedTop`/`speedBottom` min/km floats ×60 into s/km,
-/// `stepTop`/`stepBottom` spm; a missing or zero value means no threshold); the start is judged
-/// against `policy[0].validTime` windows and the season `validDate` (first slot that carries
-/// one), start only, both edges inclusive; the credited mileage is the distance with a failing
-/// band or window scoring 0, the floor (`minDistance`) scoring 0 under it, and the day's
-/// remaining budget (`dayGoal` − already credited) capping the rest. A mod that does not parse
+/// the mod's folded policy bands (`paceBand[0]`/`paceBand[1]` min/km floats ×60 into s/km,
+/// `cadenceBand[0]`/`cadenceBand[1]` spm; a missing or zero value means no threshold); the
+/// distance band indexes by sex (`distanceBandBySex[sex]`); the start is judged against
+/// `timeWindows` and the season `semesterWindows[0]` (newest first), start only, both edges
+/// inclusive; the credited mileage is the distance with a failing band or window scoring 0, the
+/// floor (`distanceBandBySex[sex][0]`) scoring 0 under it, and the day's remaining budget
+/// (`distanceBandBySex[sex][1]` − already credited) capping the rest. A mod that does not parse
 /// imposes nothing — the same reading the page had while its mod was still loading.
 ///
 /// The two `inValid*` keys are the window/season verdicts arriving **as facts** instead of a
@@ -516,20 +519,37 @@ pub fn sim_preview_json(input: &str) -> String {
         .get("mod")
         .and_then(serde_json::Value::as_str)
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-    let slot = band
+    // The mod's policy is the folded consumer-shaped object; `distanceBandBySex` is the only
+    // per-sex data, the pace/cadence bands are campus-level.
+    let policy = band
         .as_ref()
         .and_then(|mod_value| mod_value.get("policy"))
+        .and_then(serde_json::Value::as_object);
+    let number = |key: &str, at: usize| -> Option<f64> {
+        policy?
+            .get(key)?
+            .as_array()?
+            .get(at)?
+            .as_f64()
+    };
+    let sex_band = policy
+        .and_then(|policy| policy.get("distanceBandBySex"))
         .and_then(serde_json::Value::as_array)
-        .and_then(|policy| policy.get(sex));
-    let number =
-        |key: &str| slot.and_then(|slot| slot.get(key)).and_then(serde_json::Value::as_f64);
+        .and_then(|bands| bands.get(sex));
+    let min_distance = sex_band
+        .and_then(|band| band.get(0))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0) as i64;
+    let day_goal = sex_band
+        .and_then(|band| band.get(1))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0) as i64;
     // min/km floats ×60 → seconds per kilometre, truncated (`Double.toInt()`), like the page.
-    let pace_bottom = number("speedBottom").filter(|value| *value > 0.0).map(|value| (value * 60.0) as i64);
-    let pace_top = number("speedTop").filter(|value| *value > 0.0).map(|value| (value * 60.0) as i64);
-    let cadence_bottom = number("stepBottom").filter(|value| *value > 0.0).map(|value| value as i64);
-    let cadence_top = number("stepTop").filter(|value| *value > 0.0).map(|value| value as i64);
-    let min_distance = number("minDistance").map(|value| value as i64).unwrap_or(0);
-    let day_goal = number("dayGoal").map(|value| value as i64).unwrap_or(0);
+    // paceBand = [fastest, slowest] = [speedTop, speedBottom]; cadenceBand = [floor, ceiling].
+    let pace_bottom = number("paceBand", 1).filter(|value| *value > 0.0).map(|value| (value * 60.0) as i64);
+    let pace_top = number("paceBand", 0).filter(|value| *value > 0.0).map(|value| (value * 60.0) as i64);
+    let cadence_bottom = number("cadenceBand", 0).filter(|value| *value > 0.0).map(|value| value as i64);
+    let cadence_top = number("cadenceBand", 1).filter(|value| *value > 0.0).map(|value| value as i64);
 
     let pace_too_slow = pace_bottom.is_some_and(|bottom| pace_seconds > bottom);
     let pace_too_fast = pace_top.is_some_and(|top| pace_seconds < top);
@@ -547,19 +567,15 @@ pub fn sim_preview_json(input: &str) -> String {
             // that cannot parse is refused — the page had no reading for one either.
             let time_of_day = (start_epoch_millis + zone_offset * 1000).rem_euclid(86_400_000) / 1000;
             let local_day = (start_epoch_millis + zone_offset * 1000).div_euclid(86_400_000);
-            let windows: Result<Vec<(i64, i64)>, String> = band
-                .as_ref()
-                .and_then(|mod_value| mod_value.get("policy"))
-                .and_then(serde_json::Value::as_array)
-                .and_then(|policy| policy.first())
-                .and_then(|slot| slot.get("validTime"))
+            let windows: Result<Vec<(i64, i64)>, String> = policy
+                .and_then(|policy| policy.get("timeWindows"))
                 .and_then(serde_json::Value::as_array)
                 .map(|spans| {
                     spans
                         .iter()
                         .map(|span| {
                             clock_span(span).ok_or_else(|| {
-                                "validTime span is not {\"start\":\"HH:mm:ss\",\"end\":\"HH:mm:ss\"}".to_string()
+                                "timeWindows span is not [\"HH:mm:ss\",\"HH:mm:ss\"]".to_string()
                             })
                         })
                         .collect()
@@ -574,30 +590,24 @@ pub fn sim_preview_json(input: &str) -> String {
             } else {
                 Some(windows.iter().any(|(start, end)| time_of_day >= *start && time_of_day <= *end))
             };
-            let season: Result<Option<(i64, i64)>, String> = band
-                .as_ref()
-                .and_then(|mod_value| mod_value.get("policy"))
+            // The season off the head of `semesterWindows` (newest first), strict: a malformed
+            // date string is refused instead of moving a season boundary silently.
+            let season: Result<Option<(i64, i64)>, String> = policy
+                .and_then(|policy| policy.get("semesterWindows"))
                 .and_then(serde_json::Value::as_array)
-                .map(|policy| {
-                    let mut found = None;
-                    for slot in policy {
-                        let Some(span) = slot.get("validDate") else { continue };
-                        let start = span
-                            .get("start")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or("validDate.start is missing")?;
-                        let end = span
-                            .get("end")
-                            .and_then(serde_json::Value::as_str)
-                            .ok_or("validDate.end is missing")?;
-                        let start = date_string_to_day(start)
-                            .ok_or_else(|| format!("validDate.start is not YYYY-MM-DD: {start}"))?;
-                        let end = date_string_to_day(end)
-                            .ok_or_else(|| format!("validDate.end is not YYYY-MM-DD: {end}"))?;
-                        found = Some((start, end));
-                        break;
-                    }
-                    Ok::<Option<(i64, i64)>, String>(found)
+                .map(|windows| {
+                    let Some(span) = windows.first() else { return Ok(None) };
+                    let pair = span.as_array().filter(|a| a.len() == 2)
+                        .ok_or("semesterWindows[0] is not [\"YYYY-MM-DD\",\"YYYY-MM-DD\"]")?;
+                    let start = pair.first().and_then(serde_json::Value::as_str)
+                        .ok_or("semesterWindows[0][0] is missing")?;
+                    let end = pair.get(1).and_then(serde_json::Value::as_str)
+                        .ok_or("semesterWindows[0][1] is missing")?;
+                    let start = date_string_to_day(start)
+                        .ok_or_else(|| format!("semesterWindows[0][0] is not YYYY-MM-DD: {start}"))?;
+                    let end = date_string_to_day(end)
+                        .ok_or_else(|| format!("semesterWindows[0][1] is not YYYY-MM-DD: {end}"))?;
+                    Ok::<Option<(i64, i64)>, String>(Some((start, end)))
                 })
                 .unwrap_or(Ok(None));
             let season = match season {
@@ -683,16 +693,13 @@ mod preview_tests {
     fn mod_value() -> Value {
         json!({
             "meta": {"school": "Test School"},
-            "policy": [
-                {"dayGoal": 5000.0, "minDistance": 1000,
-                 "speedTop": 2.17, "speedBottom": 10.0, "stepTop": 300, "stepBottom": 60,
-                 "validDate": {"start": "2026-09-15", "end": "2026-12-27"},
-                 "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
-                {"dayGoal": 8000.0, "minDistance": 1500,
-                 "speedTop": 2.0, "speedBottom": 9.0, "stepTop": 280, "stepBottom": 70,
-                 "validDate": {"start": "2026-09-15", "end": "2026-12-27"},
-                 "validTime": [{"start": "06:00:00", "end": "21:00:00"}]}
-            ],
+            "policy": {
+                "paceBand": [2.0, 9.0],
+                "cadenceBand": [70, 280],
+                "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]],
+                "timeWindows": [["06:00:00", "21:00:00"]],
+                "semesterWindows": [["2026-09-15", "2026-12-27"]]
+            },
             "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
             "roads": {"features": [
                 {"type": "Feature", "properties": {"desc": "road"},
@@ -845,15 +852,15 @@ mod preview_tests {
         let now = at("14:00:00");
         let raw = raw_record(5000.0, 1800.0, json!([170.0]));
         let mut broken = mod_value();
-        broken["policy"][0]["validTime"] = json!([{"start": "6am", "end": "21:00:00"}]);
+        broken["policy"]["timeWindows"] = json!([["6am", "21:00:00"]]);
         let request = json!({
             "raw": raw, "mod": broken.to_string(), "sex": 1,
             "nowMillis": now, "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
         });
         let answer: Value = serde_json::from_str(&sim_preview_json(&request.to_string())).unwrap();
-        assert!(answer["error"].as_str().unwrap().contains("validTime"));
+        assert!(answer["error"].as_str().unwrap().contains("timeWindows"));
         let mut broken = mod_value();
-        broken["policy"][0]["validDate"] = json!({"start": "2026-9-15", "end": "2026-12-27"});
+        broken["policy"]["semesterWindows"] = json!([["2026-9-15", "2026-12-27"]]);
         let request = json!({
             "raw": raw, "mod": broken.to_string(), "sex": 1,
             "nowMillis": now, "alreadyToday": 0, "zoneOffsetSeconds": OFFSET,
