@@ -144,9 +144,6 @@ fn params_of(request: &serde_json::Value) -> Result<crate::SimParams, String> {
     if let Some(v) = number("staminaM")? {
         params.stamina_m = v;
     }
-    if let Some(v) = number("trackBonus")? {
-        params.track_bonus = v;
-    }
     if let Some(v) = number("restSec")? {
         params.rest_sec = v;
     }
@@ -325,13 +322,12 @@ mod tests {
         }
     }
 
-    /// Every knob in a fixed order: the six scalars, then the loiter band's two ends.
-    fn knobs(p: &crate::SimParams) -> [f64; 8] {
+    /// Every knob in a fixed order: the five scalars, then the loiter band's two ends.
+    fn knobs(p: &crate::SimParams) -> [f64; 7] {
         [
             p.run_speed_mps,
             p.walk_speed_mps,
             p.stamina_m,
-            p.track_bonus,
             p.rest_sec,
             p.stamina_decay,
             p.checkpoint_loiter.0,
@@ -352,14 +348,13 @@ mod tests {
             "runSpeedMps": 2.5,
             "walkSpeedMps": 1.1,
             "staminaM": 3000.0,
-            "trackBonus": 1.05,
             "restSec": 90.0,
             "staminaDecay": 0.8,
             "checkpointLoiter": [12.0, 20.0]
         });
         assert_eq!(
             knobs(&params_of(&r).unwrap()),
-            [2.5, 1.1, 3000.0, 1.05, 90.0, 0.8, 12.0, 20.0]
+            [2.5, 1.1, 3000.0, 90.0, 0.8, 12.0, 20.0]
         );
     }
 }

@@ -12,10 +12,50 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::dijkstra::dijkstra;
-use crate::geo::paths::{append_path, lerp, polyline_midpoint, truncate_path};
-use crate::geo::polygons::{point_in_polygon, segment_inside};
+use crate::geo::paths::{append_path, lerp, polyline_distance, polyline_midpoint, truncate_path};
+use crate::geo::polygons::{point_in_polygon, ring_distance, segment_inside};
 use crate::geo::projection::LocalProjection;
 use crate::models::{Area, CapExtension, Edge, Projection, RouteResult};
+
+/// The band half-width (m) a `speed_factor` LineString or ring measures its
+/// reach with: a point within this of the geometry carries its factor. The
+/// road camber follows the same band the retired track test used.
+pub const SPEED_FACTOR_BAND_M: f64 = 5.0;
+
+/// The accepted `speed_factor` range: a mod carrying a value outside it is
+/// refused (fast-fail at the mod door, not clamped into the model).
+pub const SPEED_FACTOR_MIN: f64 = 1.0;
+pub const SPEED_FACTOR_MAX: f64 = 3.0;
+
+/// One speed-factor zone: the geometry that carries a mod's `speed_factor`
+/// plus its reach. Points inside an area polygon, or within the band of a
+/// ring / polyline, run at the zone's factor (the fastest zone wins).
+#[derive(Debug, Clone)]
+pub struct SpeedZone {
+    pub factor: f64,
+    pub kind: SpeedZoneKind,
+}
+
+/// The geometry shapes a `speed_factor` can attach to.
+#[derive(Debug, Clone)]
+pub enum SpeedZoneKind {
+    /// Polygon `traverse: "area"`: inside the ring.
+    Area(Vec<(f64, f64)>),
+    /// Polygon `traverse: "ring"`: within the band of the ring.
+    Ring(Vec<(f64, f64)>),
+    /// LineString: within the band of the polyline.
+    Line(Vec<(f64, f64)>),
+}
+
+impl SpeedZoneKind {
+    fn covers(&self, x: f64, y: f64) -> bool {
+        match self {
+            SpeedZoneKind::Area(ring) => point_in_polygon(x, y, ring),
+            SpeedZoneKind::Ring(ring) => ring_distance(x, y, ring) <= SPEED_FACTOR_BAND_M,
+            SpeedZoneKind::Line(pts) => polyline_distance(x, y, pts) <= SPEED_FACTOR_BAND_M,
+        }
+    }
+}
 
 /// The routable campus graph plus the queries the simulator needs.
 #[derive(Debug, Clone)]
@@ -32,6 +72,8 @@ pub struct CampusMap {
     pub labels: Vec<(String, (f64, f64))>,
     /// Marked junctions (`crossing: "slow"` Points): (desc, xy).
     pub slow_spots: Vec<(String, (f64, f64))>,
+    /// Mod zones with a `speed_factor` property, as parsed.
+    pub speed_zones: Vec<SpeedZone>,
     /// The `crossing: "randlane"` Point: the track lane decision mark.
     pub randlane_mark: Option<(f64, f64)>,
     /// Per node: (neighbour, weight, edge id, forward).
@@ -78,6 +120,7 @@ impl CampusMap {
             crossing_eids: HashSet::new(),
             labels: vec![],
             slow_spots: vec![],
+            speed_zones: vec![],
             randlane_mark: None,
             adj: vec![],
             proj_eids: vec![],
@@ -140,6 +183,19 @@ impl CampusMap {
                             lonlat.iter().map(|p| self.proj.xy(p.0, p.1)).collect();
                         let mid = polyline_midpoint(&pts);
                         self.labels.push((desc.clone(), mid));
+                        // A mod's `speed_factor` on a line: the band along it.
+                        if let Some(factor) = props.get("speed_factor").and_then(|v| v.as_f64()) {
+                            if !(SPEED_FACTOR_MIN..=SPEED_FACTOR_MAX).contains(&factor) {
+                                return Err(format!(
+                                    "feature {desc:?}: speed_factor {factor} outside \
+                                     [{SPEED_FACTOR_MIN}, {SPEED_FACTOR_MAX}]"
+                                ));
+                            }
+                            self.speed_zones.push(SpeedZone {
+                                factor,
+                                kind: SpeedZoneKind::Line(pts),
+                            });
+                        }
                     }
                 }
                 "Polygon" => {
@@ -187,6 +243,24 @@ impl CampusMap {
                     }
                     let mut ring_xy: Vec<(f64, f64)> =
                         outer.iter().map(|p| self.proj.xy(p.0, p.1)).collect();
+                    // A mod's `speed_factor` on the polygon: the zone keeps
+                    // the polygon's own kind — an area covers its interior,
+                    // a ring its band. The factor is range-checked here, so
+                    // a nonsensical mod refuses at the door.
+                    if let Some(factor) = props.get("speed_factor").and_then(|v| v.as_f64()) {
+                        if !(SPEED_FACTOR_MIN..=SPEED_FACTOR_MAX).contains(&factor) {
+                            return Err(format!(
+                                "feature {desc:?}: speed_factor {factor} outside \
+                                 [{SPEED_FACTOR_MIN}, {SPEED_FACTOR_MAX}]"
+                            ));
+                        }
+                        let kind = if kind == "area" {
+                            SpeedZoneKind::Area(ring_xy.clone())
+                        } else {
+                            SpeedZoneKind::Ring(ring_xy.clone())
+                        };
+                        self.speed_zones.push(SpeedZone { factor, kind });
+                    }
                     if !run_dir.is_empty() {
                         // Align vertex order with the requested direction
                         // (planar coordinates, y points north).
@@ -428,6 +502,18 @@ impl CampusMap {
         self.areas
             .iter()
             .position(|a| a.kind == "area" && point_in_polygon(x, y, &a.ring_xy))
+    }
+
+    /// The pace multiplier the mod puts on (x, y): the fastest covering
+    /// zone's factor, 1.0 when no zone reaches here.
+    pub fn factor_at(&self, x: f64, y: f64) -> f64 {
+        let mut factor = 1.0;
+        for zone in &self.speed_zones {
+            if zone.factor > factor && zone.kind.covers(x, y) {
+                factor = zone.factor;
+            }
+        }
+        factor
     }
 
     /// Orthogonal projection onto the nearest road (area chords excluded).
@@ -904,5 +990,133 @@ fn iter_positions(feat: &Value) -> Vec<(f64, f64)> {
             })
             .unwrap_or_default(),
         _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod speed_zone_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// One small map: a road across the middle plus the zone features under test.
+    fn map_with(extra_features: Vec<serde_json::Value>) -> CampusMap {
+        let mut features = vec![json!({
+            "type": "Feature", "properties": {"desc": "road"},
+            "geometry": {"type": "LineString",
+                         "coordinates": [[0.0, 0.0], [0.001, 0.0]]}
+        })];
+        features.extend(extra_features);
+        CampusMap::from_features(features).expect("the fixture map builds")
+    }
+
+    /// The projected metre position of a GeoJSON lng/lat on the fixture map.
+    fn xy(map: &CampusMap, lng: f64, lat: f64) -> (f64, f64) {
+        map.proj.xy(lng, lat)
+    }
+
+    #[test]
+    fn a_map_without_zones_answers_one_everywhere() {
+        let map = map_with(vec![]);
+        let p = xy(&map, 0.0005, 0.0);
+        assert_eq!(map.factor_at(p.0, p.1), 1.0);
+    }
+
+    #[test]
+    fn an_area_zone_covers_its_interior_only() {
+        let map = map_with(vec![json!({
+            "type": "Feature",
+            "properties": {"desc": "plaza", "traverse": "area", "speed_factor": 1.3},
+            "geometry": {"type": "Polygon", "coordinates": [[
+                [0.0, 0.0], [0.002, 0.0], [0.002, 0.001], [0.0, 0.001], [0.0, 0.0]
+            ]]}
+        })]);
+        let inside = xy(&map, 0.001, 0.0005);
+        assert!((map.factor_at(inside.0, inside.1) - 1.3).abs() < 1e-9);
+        let outside = xy(&map, 0.004, 0.004);
+        assert_eq!(map.factor_at(outside.0, outside.1), 1.0);
+    }
+
+    #[test]
+    fn a_ring_zone_covers_its_band() {
+        let map = map_with(vec![json!({
+            "type": "Feature",
+            "properties": {"desc": "track", "traverse": "ring", "speed_factor": 1.25},
+            "geometry": {"type": "Polygon", "coordinates": [[
+                [0.004, 0.0], [0.006, 0.0], [0.006, 0.002], [0.004, 0.002], [0.004, 0.0]
+            ]]}
+        })]);
+        // On the ring's edge: within the 5 m band.
+        let on_edge = xy(&map, 0.005, 0.0);
+        assert!((map.factor_at(on_edge.0, on_edge.1) - 1.25).abs() < 1e-9);
+        // Deep inside the ring (well past the band): no factor.
+        let deep = xy(&map, 0.005, 0.001);
+        let deep_xy = map.proj.xy(deep.0, deep.1);
+        let _ = deep_xy;
+        let deep_m = map.proj.xy(0.005, 0.001);
+        // 0.001° lat is ~111 m, far past the band.
+        assert_eq!(map.factor_at(deep_m.0, deep_m.1), 1.0);
+    }
+
+    #[test]
+    fn a_line_zone_covers_its_band() {
+        let map = map_with(vec![json!({
+            "type": "Feature",
+            "properties": {"desc": "avenue", "speed_factor": 1.1},
+            "geometry": {"type": "LineString",
+                         "coordinates": [[0.0, 0.002], [0.002, 0.002]]}
+        })]);
+        // On the line: the factor applies.
+        let on_line = xy(&map, 0.001, 0.002);
+        assert!((map.factor_at(on_line.0, on_line.1) - 1.1).abs() < 1e-9);
+        // ~111 m off the line: past the band.
+        let far = xy(&map, 0.001, 0.003);
+        assert_eq!(map.factor_at(far.0, far.1), 1.0);
+    }
+
+    #[test]
+    fn overlapping_zones_take_the_fastest() {
+        let map = map_with(vec![
+            json!({
+                "type": "Feature",
+                "properties": {"desc": "slow shade", "traverse": "area", "speed_factor": 1.1},
+                "geometry": {"type": "Polygon", "coordinates": [[
+                    [0.0, 0.0], [0.002, 0.0], [0.002, 0.001], [0.0, 0.001], [0.0, 0.0]
+                ]]}
+            }),
+            json!({
+                "type": "Feature",
+                "properties": {"desc": "fast lane", "speed_factor": 1.4},
+                "geometry": {"type": "LineString",
+                             "coordinates": [[0.0, 0.0005], [0.002, 0.0005]]}
+            }),
+        ]);
+        let both = xy(&map, 0.001, 0.0005);
+        assert!((map.factor_at(both.0, both.1) - 1.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_out_of_range_factor_refuses_the_map() {
+        for factor in [0.5, 3.5] {
+            let err = CampusMap::from_features(vec![json!({
+                "type": "Feature",
+                "properties": {"desc": "road", "speed_factor": factor},
+                "geometry": {"type": "LineString",
+                             "coordinates": [[0.0, 0.0], [0.001, 0.0]]}
+            })])
+            .expect_err("an out-of-range factor refuses the map");
+            assert!(err.contains("speed_factor"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_non_numeric_factor_is_ignored() {
+        let map = map_with(vec![json!({
+            "type": "Feature",
+            "properties": {"desc": "road", "speed_factor": "fast"},
+            "geometry": {"type": "LineString",
+                         "coordinates": [[0.0, 0.0], [0.001, 0.0]]}
+        })]);
+        let p = xy(&map, 0.0005, 0.0);
+        assert_eq!(map.factor_at(p.0, p.1), 1.0);
     }
 }

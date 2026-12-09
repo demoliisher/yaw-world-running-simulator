@@ -1,10 +1,10 @@
 //! Speed scheduling and cadence derivation for a scoring run.
 //!
 //! Matches Python `routing/pacing.py`. Four effects shape the speed along
-//! the route: the track area factor, stamina & rests, the checkpoint dwell
-//! (a random reading spell per checkpoint), and slow spots (corners plus
-//! the map's marked junctions). Speed never jumps: the actual speed chases
-//! the current target under per-leg acceleration limits drawn from one
+//! the route: the map's speed-factor zones, stamina & rests, the checkpoint
+//! dwell (a random reading spell per checkpoint), and slow spots (corners
+//! plus the map's marked junctions). Speed never jumps: the actual speed
+//! chases the current target under per-leg acceleration limits drawn from one
 //! band, redrawn each time the chase switches between climbing and braking.
 //!
 //! The parameter table below is the built-in default set: callers override
@@ -40,18 +40,14 @@ pub const PLAYBACK_DEFAULT: i64 = 100;
 // Gait speeds. The goal is a qualifying record (minRunTime 360 s, validDis
 // >= selDistance, effective pace <= 10 min/km, 30 s windows inside the rule
 // bands), so the default gait is a ~9'20''/9'50'' run/walk pair. The slider
-// tops out just below the rule's speedTop: at 4.20 m/s even the x1.80
-// track bonus keeps every 30 s window slower than 2.17 min/km.
+// tops out just below the rule's speedTop: at 4.20 m/s every 30 s window
+// stays slower than 2.17 min/km.
 pub const WALK_SPEED_MPS: f64 = 1.70;
 pub const WALK_SPEED_MIN_MPS: f64 = 60.0; // slider 0.60 m/s, cm/s units
 pub const WALK_SPEED_MAX_MPS: f64 = 200.0; // slider 2.00 m/s
 pub const RUN_SPEED_DEFAULT_MPS: f64 = 1.80; // the 9'15'' cruise
 pub const RUN_SPEED_MIN_MPS: f64 = 20.0; // slider 0.20 m/s
 pub const RUN_SPEED_MAX_MPS: f64 = 420.0; // slider 4.20 m/s
-pub const TRACK_RUN_FACTOR: f64 = 1.25; // fresh track pace = road pace x this
-pub const TRACK_RUN_MIN_PCT: f64 = 100.0; // slider: track bonus x1.00
-pub const TRACK_RUN_MAX_PCT: f64 = 180.0; // slider: track bonus x1.80
-pub const TRACK_BAND_M: f64 = 5.0; // on-track band half-width
 
 // Stamina pool: sized so a default ~2 km route drains it once — one bout,
 // one rest, one slower resume.
@@ -60,7 +56,6 @@ pub const STAMINA_MIN_M: f64 = 100.0;
 pub const STAMINA_MAX_M: f64 = 6000.0;
 
 pub const STAMINA_RUN_RATE: f64 = 1.0; // pool metres drained per metre run
-pub const STAMINA_TRACK_COST: f64 = 0.5; // track running drains at this
 pub const REST_DEFAULT_SEC: f64 = 60.0; // one rest spell, at walking speed
 pub const REST_MIN_SEC: f64 = 10.0;
 pub const REST_MAX_SEC: f64 = 600.0;
@@ -109,7 +104,6 @@ pub struct PhysioParams {
     pub run_speed_mps: f64,
     pub walk_speed_mps: f64,
     pub stamina_m: f64,
-    pub track_bonus: f64,
     pub rest_sec: f64,
     pub stamina_decay: f64,
     /// The dwell band in seconds: each checkpoint draws uniformly from it.
@@ -122,7 +116,6 @@ impl Default for PhysioParams {
             run_speed_mps: RUN_SPEED_DEFAULT_MPS,
             walk_speed_mps: WALK_SPEED_MPS,
             stamina_m: STAMINA_DEFAULT_M,
-            track_bonus: TRACK_RUN_FACTOR,
             rest_sec: REST_DEFAULT_SEC,
             stamina_decay: STAMINA_DECAY_DEFAULT,
             checkpoint_loiter_range: CHECKPOINT_LOITER_RANGE,
@@ -221,12 +214,11 @@ impl SchedRng {
 /// radius and hold the runner for a reading spell, the stamina pool
 /// switches running/walking with rests, and corners plus marked junctions
 /// cost speed.
-pub struct SpeedScheduler {
+pub struct SpeedScheduler<'a> {
     #[allow(dead_code)] // kept for parity with the Python attribute bag
     physio: PhysioParams,
     rng: SchedRng,
-    run_road: f64,   // fresh road pace
-    run_track: f64,  // road pace x the track bonus
+    run_road: f64,  // fresh road pace
     walk: f64,
     stamina_max: f64,
     rest_sec: f64,
@@ -240,15 +232,17 @@ pub struct SpeedScheduler {
     finish_at_m: f64,
     stride_scale: f64,
     anchor_stations: Vec<f64>,
-    track_test: Box<dyn Fn(f64, f64) -> bool>,
+    /// The location's pace multiplier (the mod's `speed_factor` zones; 1.0
+    /// off-zone). Borrows the map for the scheduler's whole life.
+    factor_test: Box<dyn Fn(f64, f64) -> f64 + 'a>,
     slow_stations: Vec<f64>,
 }
 
-impl SpeedScheduler {
+impl<'a> SpeedScheduler<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         anchor_stations: Vec<f64>,
-        track_test: Box<dyn Fn(f64, f64) -> bool>,
+        factor_test: Box<dyn Fn(f64, f64) -> f64 + 'a>,
         slow_stations: Vec<f64>,
         seed: u64,
         walk_from_m: f64,
@@ -257,7 +251,6 @@ impl SpeedScheduler {
         physio: PhysioParams,
     ) -> Self {
         let run_road = physio.run_speed_mps.max(1.0);
-        let run_track = run_road * physio.track_bonus;
         let walk = physio.walk_speed_mps.min(run_road);
         let loiter_range = physio.checkpoint_loiter_range;
         Self {
@@ -278,12 +271,11 @@ impl SpeedScheduler {
             finish_at_m,
             stride_scale,
             anchor_stations: anchor_stations.into_iter().filter(|&s| s > 1.0).collect(),
-            track_test,
+            factor_test,
             slow_stations,
             physio,
             rng: SchedRng(seed),
             run_road,
-            run_track,
             walk,
         }
     }
@@ -384,7 +376,6 @@ impl SpeedScheduler {
             let v_target;
             let gait;
             let pool_mode: u8; // 0 hold, 1 run, 2 rest
-            let mut on_track = false;
             if let Some(_k) = loiter_idx {
                 // Walk on while reading the next target; the position stays
                 // on the path so the speed column keeps summing to distance.
@@ -397,8 +388,8 @@ impl SpeedScheduler {
                 gait = false;
                 pool_mode = 2;
             } else {
-                on_track = (self.track_test)(p.0, p.1);
-                let base = if on_track { self.run_track } else { self.run_road };
+                // The mod's own pace multiplier at this spot (1.0 off-zone).
+                let base = run_road_here(self.run_road, (self.factor_test)(p.0, p.1));
                 // Endurance shapes the run: a bout fades with the pool, and
                 // every rest drops the whole pace one notch.
                 let frac = if stamina_cap > 0.0 { stamina / stamina_cap } else { 0.0 };
@@ -457,9 +448,7 @@ impl SpeedScheduler {
                     stamina = rest_cap * (1.0 - rest_left.max(0.0) / self.rest_sec);
                 }
                 1 => {
-                    let drain = STAMINA_RUN_RATE
-                        * if on_track { STAMINA_TRACK_COST } else { 1.0 };
-                    stamina = (stamina - step * drain).max(0.0);
+                    stamina = (stamina - step * STAMINA_RUN_RATE).max(0.0);
                     if stamina <= 0.0 && self.rest_sec > 0.0 {
                         resting = true;
                         rest_left = self.rest_sec;
@@ -544,6 +533,13 @@ impl SpeedScheduler {
 
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     (b.0 - a.0).hypot(b.1 - a.1)
+}
+
+/// The pace the mod puts under this spot: the road pace times the location's
+/// factor. A factor below 1 cannot be expressed through the map (the door
+/// refuses it), so the road pace floors the product.
+fn run_road_here(run_road: f64, factor: f64) -> f64 {
+    run_road * factor.max(1.0)
 }
 
 /// Stations where the pace schedule slows: real corners and marked spots.

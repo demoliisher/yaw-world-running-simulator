@@ -35,6 +35,32 @@ pub fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
     (b.0 - a.0).hypot(b.1 - a.1)
 }
 
+/// Shortest distance from the point to the polyline (metres). A single-point
+/// polyline degenerates to the point distance.
+pub fn polyline_distance(x: f64, y: f64, pts: &[(f64, f64)]) -> f64 {
+    let mut best = f64::INFINITY;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let ll = dx * dx + dy * dy;
+        let d = if ll <= 0.0 {
+            (x - a.0).hypot(y - a.1)
+        } else {
+            let t = (((x - a.0) * dx + (y - a.1) * dy) / ll).clamp(0.0, 1.0);
+            (x - a.0 - t * dx).hypot(y - a.1 - t * dy)
+        };
+        if d < best {
+            best = d;
+        }
+    }
+    if best.is_infinite() {
+        if let Some(p) = pts.first() {
+            best = (x - p.0).hypot(y - p.1);
+        }
+    }
+    best
+}
+
 /// Append `src` to `dst`, dropping a duplicated joint point.
 pub fn append_path(dst: &mut Vec<(f64, f64)>, src: &[(f64, f64)]) {
     if src.is_empty() {
@@ -94,5 +120,15 @@ mod tests {
         append_path(&mut dst, &[(5.0, 0.0), (9.0, 0.0)]);
         assert_eq!(dst.len(), 3);
         assert_eq!(dst[2], (9.0, 0.0));
+    }
+
+    #[test]
+    fn polyline_distance_hits_the_segments() {
+        let pts = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)];
+        assert!((polyline_distance(5.0, -3.0, &pts) - 3.0).abs() < 1e-9);
+        assert!((polyline_distance(13.0, 5.0, &pts) - 3.0).abs() < 1e-9);
+        assert!((polyline_distance(5.0, 5.0, &pts) - 5.0).abs() < 1e-9);
+        // Degenerate single-point polyline: the point distance.
+        assert!((polyline_distance(1.0, 1.0, &[(2.0, 3.0)]) - (1.0f64).hypot(2.0)).abs() < 1e-9);
     }
 }

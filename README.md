@@ -89,7 +89,7 @@ the same seed is not bit-identical across the two; cross-checking compares stati
 | `geo/` | `geo/` | Projection, polygon tests, polyline tools |
 | `routing/models.py` | `models.rs` | Edge / Area / RouteResult / PointRun |
 | `routing/dijkstra.py` | `dijkstra.rs` | Shortest paths (one-way constraints) |
-| `routing/campus_map.py` | `campus_map.rs` | Graph building, routing, checkpoints, laps (`plan_point_run` not ported: retired mode) |
+| `routing/campus_map.py` | `campus_map.rs` | Graph building, routing, checkpoints, laps, speed-factor zones (`plan_point_run` not ported: retired mode) |
 | `routing/stroll.py` | `stroll.rs` | Right-lane strolling, corner arcs, track lane assignment |
 | `routing/pacing.py` | `pacing.rs` | Speed scheduling, stamina, speed ramps, cadence |
 | `routing/altitude.py` | `altitude.rs` | Elevation profile + device jitter + road camber |
@@ -114,7 +114,7 @@ section (local planning notes, not published).
 ## Development
 
 ```bash
-cargo test          # 56 tests: unit + real-mod integration
+cargo test          # 64 tests: unit + real-mod integration
 cargo build --release
 
 # Android artifact (working directory: this repository); the artifact contract and version-string

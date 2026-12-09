@@ -287,16 +287,12 @@ fn assemble(
         let st = anchor_stations_of(&walked, &anchors);
         let slow = slow_stations_of(&walked, &forced_slow, crate::pacing::SLOW_SPOT_RADIUS_M);
         let finish_at = random_finish_station(total_m, return_station, stroll_seed);
-        let track_ring: Vec<(f64, f64)> =
-            track_guide.as_ref().map(|g| g.0.clone()).unwrap_or_default();
-        let track_test = move |x: f64, y: f64| -> bool {
-            !track_ring.is_empty()
-                && crate::geo::polygons::ring_distance(x, y, &track_ring)
-                    <= crate::pacing::TRACK_BAND_M
-        };
+        // The mod's own pace multiplier, read straight off the map; the box
+        // borrows `cmap` for the scheduler's life (it dies before `cmap`).
+        let factor_test = move |x: f64, y: f64| -> f64 { cmap.factor_at(x, y) };
         let mut sched = SpeedScheduler::new(
             st,
-            Box::new(track_test),
+            Box::new(factor_test),
             slow,
             schedule_seed,
             return_station,
