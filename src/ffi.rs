@@ -177,7 +177,7 @@ mod tests {
     /// A mod that passes `SchoolMod::from_value`; no plan is ever asked of it.
     fn mod_value() -> Value {
         json!({
-            "meta": {"school": "Test School"},
+            "meta": {"updatedAt": "2026-12-04"},
             "policy": {
                 "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]]
             },
@@ -232,7 +232,7 @@ mod tests {
             (json!({"mod": 7}), "missing mod"),
             ({
                 let mut r = request();
-                r["mod"] = json!({"meta": {"school": "x"}});
+                r["mod"] = json!({"meta": {}});
                 r
             }, "mod policy must be the folded policy object"),
             ({
@@ -687,7 +687,7 @@ mod preview_tests {
 
     fn mod_value() -> Value {
         json!({
-            "meta": {"school": "Test School"},
+            "meta": {"updatedAt": "2026-12-04"},
             "policy": {
                 "paceBand": [2.0, 9.0],
                 "cadenceBand": [70, 280],
@@ -707,7 +707,6 @@ mod preview_tests {
     /// One finished-looking record: 5 km in 30:00 = 360 s/km, cadence per case.
     fn raw_record(total_m: f64, total_sec: f64, cadence: Value) -> String {
         json!({
-            "school": "Test School",
             "seed": 42u64,
             "total_m": total_m,
             "total_sec": total_sec,

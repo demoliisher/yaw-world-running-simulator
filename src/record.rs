@@ -269,7 +269,7 @@ mod tests {
     /// latitude 22.4, cumulative steps 5 per fix. No receiver columns — the oldest raw shape.
     fn raw_record() -> String {
         json!({
-            "school": "Test School", "seed": 42u64,
+            "seed": 42u64,
             "total_m": 62.0, "total_sec": 30.0,
             "fixes": (0..7).map(|index| json!({
                 "t": index as f64 * 5.0,

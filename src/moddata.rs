@@ -38,10 +38,9 @@ impl RunRules {
     }
 }
 
-/// A parsed school mod: name, both sexes' distance bands, fence, road features.
+/// A parsed school mod: both sexes' distance bands, fence, road features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchoolMod {
-    pub school: String,
     /// Indexed by the server's `sex` value: slot 0 is sex 0 (female), slot 1 is sex 1 (male).
     pub policy: [RunRules; 2],
     /// Fence points in the mod's own [lat, lng] order.
@@ -58,15 +57,6 @@ impl SchoolMod {
         let obj = data
             .as_object()
             .ok_or_else(|| "mod must be a JSON object".to_string())?;
-        let school = obj
-            .get("meta")
-            .and_then(|meta| meta.get("school"))
-            .and_then(|s| s.as_str())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        if school.is_empty() {
-            return Err("mod has no meta.school name".to_string());
-        }
         // The mod's policy is the folded consumer-shaped object the mods repository publishes;
         // the only per-sex data is `distanceBandBySex`.
         let policy = obj
@@ -112,7 +102,6 @@ impl SchoolMod {
             return Err("roads carries no features".to_string());
         }
         Ok(Self {
-            school,
             policy: [female, male],
             fence_ll,
             roads_features,
@@ -142,7 +131,7 @@ mod tests {
 
     fn valid_mod() -> serde_json::Value {
         json!({
-            "meta": {"school": "Test School", "updatedAt": "2026-12-04"},
+            "meta": {"updatedAt": "2026-12-04"},
             "policy": {
                 "paceBand": [2.17, 10.0],
                 "cadenceBand": [60, 300],
@@ -160,7 +149,6 @@ mod tests {
     #[test]
     fn wraps_all_sections_and_expands_the_distance_bands() {
         let m = SchoolMod::from_value(&valid_mod()).unwrap();
-        assert_eq!(m.school, "Test School");
         assert_eq!(m.policy[1].day_goal_m, 8000.0);
         assert_eq!(m.policy[0].min_distance_m, 1000.0);
         assert_eq!(m.fence_ll.len(), 3);
@@ -173,9 +161,6 @@ mod tests {
         assert!(m.rules_for(1).is_ok());
         assert!(m.rules_for(0).is_ok());
         assert!(m.rules_for(2).is_err());
-        let mut broken = valid_mod();
-        broken["meta"]["school"] = json!("");
-        assert!(SchoolMod::from_value(&broken).is_err());
         // The old two-slot array shape is the pre-fold shape: refused, not misread.
         let mut array_shape = valid_mod();
         array_shape["policy"] = json!([{"dayGoal": 5000.0, "minDistance": 1000.0},

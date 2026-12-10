@@ -23,7 +23,6 @@ use crate::stroll::build_stroll_path;
 /// (`ffi::sim_preview_json` reads the record it just generated to judge it against the rules).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
-    pub school: String,
     pub seed: u64,
     pub total_m: f64,
     pub total_sec: f64,
@@ -337,7 +336,6 @@ fn assemble(
     };
 
     Ok(RunRecord {
-        school: mod_.school.clone(),
         seed: stroll_seed,
         total_m,
         total_sec,

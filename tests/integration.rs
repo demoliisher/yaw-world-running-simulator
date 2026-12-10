@@ -154,7 +154,6 @@ fn simulate_produces_a_qualifying_record() {
     let Some(m) = load_mod() else { return };
     let rec = simulate(&m, &SimParams::default(), START_LL, 42, 1, 0.0)
         .expect("simulate should plan");
-    assert_eq!(rec.school, m.school);
     assert_eq!(rec.sex, 1);
     assert_eq!(rec.day_goal_m, 8000.0);
     assert!(rec.total_m > 1500.0, "above minDistance: {}", rec.total_m);
